@@ -11,7 +11,7 @@ type Timing = [timestamp: number, duration: number | null];
 const data = path.join(__dirname, 'fixtures', 'reordered-video');
 const inventory: Inventory = JSON.parse(readFileSync(path.join(data, 'inventory.json'), 'utf8'));
 
-function decode(fixture: keyof Inventory, codec: string, useWorkerThread: boolean, runs = 1) {
+function decode(fixture: keyof Inventory, codec: string, useWorkerThread: boolean) {
   if (useWorkerThread) expect(typeof native.VideoDecoderAsync).toBe('function');
   const bytes = readFileSync(path.join(data, `${fixture}.bin`));
   const { sizes, displayOrder } = inventory[fixture];
@@ -21,9 +21,7 @@ function decode(fixture: keyof Inventory, codec: string, useWorkerThread: boolea
     (Math.floor(index / 2) - 5) * 1000,
     index + 101,
   ];
-  const expected = Array.from({ length: runs }, (_, run) =>
-    displayOrder.map(index => timing(run * sizes.length + index)),
-  ).flat();
+  const expected = displayOrder.map(timing);
   const output: Timing[] = [];
   const errors: Error[] = [];
   let firstFrame!: () => void;
@@ -41,20 +39,18 @@ function decode(fixture: keyof Inventory, codec: string, useWorkerThread: boolea
 
   try {
     decoder.configure({ codec, useWorkerThread });
-    for (let run = 0; run < runs; run++) {
-      let offset = 0;
-      for (const [index, size] of sizes.entries()) {
-        const [timestamp, duration] = timing(run * sizes.length + index);
-        decoder.decode(new EncodedVideoChunk({
-          type: index === 0 ? 'key' : 'delta',
-          timestamp,
-          duration,
-          data: bytes.subarray(offset, offset + size),
-        }));
-        offset += size;
-      }
-      expect(offset).toBe(bytes.length);
+    let offset = 0;
+    for (const [index, size] of sizes.entries()) {
+      const [timestamp, duration] = timing(index);
+      decoder.decode(new EncodedVideoChunk({
+        type: index === 0 ? 'key' : 'delta',
+        timestamp,
+        duration,
+        data: bytes.subarray(offset, offset + size),
+      }));
+      offset += size;
     }
+    expect(offset).toBe(bytes.length);
     return { decoder, output, errors, expected, hasOutput };
   } catch (error) {
     decoder.close();
@@ -96,18 +92,35 @@ describe.each([
     }
   }, 15000);
 
-  it('delivers all worker frames before each flush resolves with a busy queue', async () => {
-    // More output events than one Node TSFN dispatch turn can consume. Multiple
-    // pending flushes also exercise ownership of the individual completion handles.
-    const { decoder, output, errors, expected } = decode(fixture, codec, true, 48);
+  it('delivers all worker frames before each native flush callback with a busy queue', async () => {
+    const bytes = readFileSync(path.join(data, `${fixture}.bin`));
+    const { sizes } = inventory[fixture];
+    const runs = 80;
+    let seen = 0;
+    const errors: string[] = [];
+    const decoder = new native.VideoDecoderAsync(
+      (frame: { close(): void }) => { seen++; frame.close(); },
+      (error: string) => errors.push(error),
+    );
     try {
-      const first = decoder.flush().then(() => {
-        expect(output).toEqual(expected);
+      decoder.configure({ codec: fixture });
+      for (let run = 0; run < runs; run++) {
+        let offset = 0;
+        for (const [index, size] of sizes.entries()) {
+          const timestamp = (run * sizes.length + index) * 1000;
+          decoder.decode(bytes.subarray(offset, offset + size), index === 0, timestamp, index + 1);
+          offset += size;
+        }
+      }
+      const flush = () => new Promise<number>((resolve, reject) => {
+        decoder.flush((error: Error | null) => error ? reject(error) : resolve(seen));
       });
-      const second = decoder.flush().then(() => {
-        expect(output).toEqual(expected);
-      });
-      await Promise.all([first, second]);
+      const first = flush();
+      const second = flush();
+      // Back up the native dispatch queue while the decoder thread works.
+      // Assert at native completion, before the JS wrapper's extra event-loop wait.
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
+      expect(await Promise.all([first, second])).toEqual([runs * sizes.length, runs * sizes.length]);
       expect(errors).toEqual([]);
     } finally {
       decoder.close();
