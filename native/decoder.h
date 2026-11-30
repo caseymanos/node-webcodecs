@@ -24,7 +24,6 @@ private:
     void Reset(const Napi::CallbackInfo& info);
     void Close(const Napi::CallbackInfo& info);
 
-    void EmitFrame(Napi::Env env, AVFrame* frame, int64_t timestamp, int64_t duration);
     void EmitError(Napi::Env env, const std::string& message);
 
     AVCodecContext* codecCtx_;

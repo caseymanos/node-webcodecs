@@ -523,6 +523,19 @@ Napi::Value VideoFrameNative::Scale(const Napi::CallbackInfo& info) {
     return NewInstance(env, out);
 }
 
+void VideoFrameNative::EmitDecoded(Napi::Env env, const Napi::Function& callback, AVFrame* frame) {
+    // A frame can be released by a later packet or during drain. Its PTS and
+    // duration belong to the decoded picture, regardless of what released it.
+    const int64_t timestamp = frame->pts;
+    const int64_t duration = NWC_FRAME_DURATION(frame);
+    Napi::Object nativeFrame = NewInstance(env, frame);
+    callback.Call({
+        nativeFrame,
+        Napi::Number::New(env, static_cast<double>(timestamp)),
+        Napi::Number::New(env, static_cast<double>(duration))
+    });
+}
+
 Napi::Object VideoFrameNative::NewInstance(Napi::Env env, AVFrame* frame) {
     Napi::Object obj = constructor.New({});
     VideoFrameNative* instance = Napi::ObjectWrap<VideoFrameNative>::Unwrap(obj);

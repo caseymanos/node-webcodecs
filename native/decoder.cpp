@@ -182,21 +182,12 @@ void VideoDecoderNative::Decode(const Napi::CallbackInfo& info) {
 
         // Clone frame and emit
         AVFrame* outputFrame = av_frame_clone(frame);
-        EmitFrame(env, outputFrame, timestamp, duration);
+        VideoFrameNative::EmitDecoded(env, outputCallback_.Value(), outputFrame);
         av_frame_unref(frame);
     }
 
     av_frame_free(&frame);
     av_packet_free(&packet);
-}
-
-void VideoDecoderNative::EmitFrame(Napi::Env env, AVFrame* frame, int64_t timestamp, int64_t duration) {
-    Napi::Object nativeFrame = VideoFrameNative::NewInstance(env, frame);
-    outputCallback_.Value().Call({
-        nativeFrame,
-        Napi::Number::New(env, timestamp),
-        Napi::Number::New(env, duration)
-    });
 }
 
 void VideoDecoderNative::EmitError(Napi::Env env, const std::string& message) {
@@ -214,7 +205,7 @@ Napi::Value VideoDecoderNative::Flush(const Napi::CallbackInfo& info) {
         int ret;
         while ((ret = avcodec_receive_frame(codecCtx_, frame)) >= 0) {
             AVFrame* outputFrame = av_frame_clone(frame);
-            EmitFrame(env, outputFrame, frame->pts, NWC_FRAME_DURATION(frame));
+            VideoFrameNative::EmitDecoded(env, outputCallback_.Value(), outputFrame);
             av_frame_unref(frame);
         }
         av_frame_free(&frame);

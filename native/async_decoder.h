@@ -23,14 +23,9 @@ struct DecodeJob {
     bool isFlush;
 };
 
-// Result from worker thread back to JS
+// Error reported from the worker thread back to JS.
 struct DecodeResult {
-    AVFrame* frame;  // Ownership transferred to callback
-    int64_t timestamp;
-    int64_t duration;
-    bool isError;
     std::string errorMessage;
-    bool isFlushComplete;
 };
 
 class VideoDecoderAsync : public Napi::ObjectWrap<VideoDecoderAsync> {

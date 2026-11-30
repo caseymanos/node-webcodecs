@@ -264,8 +264,6 @@ void VideoDecoderAsync::ProcessDecode(DecodeJob& job) {
         av_strerror(ret, errBuf, sizeof(errBuf));
 
         DecodeResult result;
-        result.frame = nullptr;
-        result.isError = true;
         result.errorMessage = std::string("Decode error: ") + errBuf;
 
         tsfnError_.BlockingCall(&result, [](Napi::Env env, Napi::Function fn, DecodeResult* res) {
@@ -287,8 +285,6 @@ void VideoDecoderAsync::ProcessDecode(DecodeJob& job) {
             av_strerror(ret, errBuf, sizeof(errBuf));
 
             DecodeResult result;
-            result.frame = nullptr;
-            result.isError = true;
             result.errorMessage = std::string("Decode error: ") + errBuf;
 
             tsfnError_.BlockingCall(&result, [](Napi::Env env, Napi::Function fn, DecodeResult* res) {
@@ -297,28 +293,10 @@ void VideoDecoderAsync::ProcessDecode(DecodeJob& job) {
             break;
         }
 
-        // Clone frame for output
         AVFrame* outputFrame = av_frame_clone(frame);
-
-        DecodeResult* result = new DecodeResult();
-        result->frame = outputFrame;
-        result->timestamp = job.timestamp;
-        result->duration = job.duration;
-        result->isError = false;
-        result->isFlushComplete = false;
-
-        // Call JS callback
-        tsfnOutput_.BlockingCall(result, [](Napi::Env env, Napi::Function fn, DecodeResult* res) {
-            Napi::Object nativeFrame = VideoFrameNative::NewInstance(env, res->frame);
-
-            fn.Call({
-                nativeFrame,
-                Napi::Number::New(env, static_cast<double>(res->timestamp)),
-                Napi::Number::New(env, static_cast<double>(res->duration))
-            });
-
-            delete res;
-        });
+        if (tsfnOutput_.BlockingCall(outputFrame, VideoFrameNative::EmitDecoded) != napi_ok) {
+            av_frame_free(&outputFrame);
+        }
 
         av_frame_unref(frame);
     }
@@ -341,26 +319,10 @@ void VideoDecoderAsync::ProcessFlush() {
     while ((ret = avcodec_receive_frame(codecCtx_, frame)) >= 0) {
         AVFrame* outputFrame = av_frame_clone(frame);
 
-        DecodeResult* result = new DecodeResult();
-        result->frame = outputFrame;
-        result->timestamp = frame->pts;
-        result->duration = NWC_FRAME_DURATION(frame);
-        result->isError = false;
-        result->isFlushComplete = false;
-
-        // Use NonBlockingCall to prevent deadlock in resource-constrained environments
-        // (CI, serverless, containers) where the JS event loop may be starved
-        tsfnOutput_.NonBlockingCall(result, [](Napi::Env env, Napi::Function fn, DecodeResult* res) {
-            Napi::Object nativeFrame = VideoFrameNative::NewInstance(env, res->frame);
-
-            fn.Call({
-                nativeFrame,
-                Napi::Number::New(env, static_cast<double>(res->timestamp)),
-                Napi::Number::New(env, static_cast<double>(res->duration))
-            });
-
-            delete res;
-        });
+        // Keep drain output nonblocking for resource-constrained environments.
+        if (tsfnOutput_.NonBlockingCall(outputFrame, VideoFrameNative::EmitDecoded) != napi_ok) {
+            av_frame_free(&outputFrame);
+        }
 
         av_frame_unref(frame);
     }
