@@ -2,6 +2,7 @@
 #define FRAME_H
 
 #include <napi.h>
+#include <memory>
 
 extern "C" {
 #include <libavutil/frame.h>
@@ -18,10 +19,17 @@ extern "C" {
 #define NWC_FRAME_DURATION(f) ((f)->duration)
 #endif
 
+struct AvFrameDeleter {
+    void operator()(AVFrame* frame) const { av_frame_free(&frame); }
+};
+
+using DecodedFramePtr = std::unique_ptr<AVFrame, AvFrameDeleter>;
+
 class VideoFrameNative : public Napi::ObjectWrap<VideoFrameNative> {
 public:
     static Napi::Object Init(Napi::Env env, Napi::Object exports);
     static Napi::Object NewInstance(Napi::Env env, AVFrame* frame);
+    static void EmitDecoded(Napi::Env env, const Napi::Function& callback, DecodedFramePtr frame);
     static Napi::FunctionReference constructor;
 
     VideoFrameNative(const Napi::CallbackInfo& info);
