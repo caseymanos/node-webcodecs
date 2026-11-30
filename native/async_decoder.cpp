@@ -379,7 +379,7 @@ Napi::Value VideoDecoderAsync::Flush(const Napi::CallbackInfo& info) {
     }
 
     // Each job owns its own completion callback until it reaches the output FIFO.
-    DecodeJob job;
+    DecodeJob job{};
     job.flush = Napi::ThreadSafeFunction::New(
         env, info[0].As<Napi::Function>(), "VideoDecoderAsyncFlush", 0, 1);
     {
