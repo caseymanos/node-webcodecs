@@ -337,7 +337,7 @@ void VideoDecoderAsync::ProcessFlush(Napi::ThreadSafeFunction flush) {
     // Its separate flush TSFN stays referenced until that marker is delivered.
     // When receive returns EXIT, the output queue is already closing.
     if (ret != AVERROR_EXIT) {
-        QueueOutput({{}, flush, ret == AVERROR_EOF ? 0 : ret});
+        QueueOutput({{}, flush, ret == AVERROR_EOF || ret == AVERROR(EAGAIN) ? 0 : ret});
     }
 }
 
