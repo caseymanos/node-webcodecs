@@ -523,12 +523,14 @@ Napi::Value VideoFrameNative::Scale(const Napi::CallbackInfo& info) {
     return NewInstance(env, out);
 }
 
-void VideoFrameNative::EmitDecoded(Napi::Env env, const Napi::Function& callback, AVFrame* frame) {
+void VideoFrameNative::EmitDecoded(Napi::Env env, const Napi::Function& callback, DecodedFramePtr frame) {
     // A frame can be released by a later packet or during drain. Its PTS and
     // duration belong to the decoded picture, regardless of what released it.
     const int64_t timestamp = frame->pts;
-    const int64_t duration = NWC_FRAME_DURATION(frame);
-    Napi::Object nativeFrame = NewInstance(env, frame);
+    const int64_t duration = NWC_FRAME_DURATION(frame.get());
+    Napi::Object nativeFrame = NewInstance(env, frame.get());
+    if (nativeFrame.IsEmpty()) return;
+    frame.release();
     callback.Call({
         nativeFrame,
         Napi::Number::New(env, static_cast<double>(timestamp)),
@@ -538,7 +540,9 @@ void VideoFrameNative::EmitDecoded(Napi::Env env, const Napi::Function& callback
 
 Napi::Object VideoFrameNative::NewInstance(Napi::Env env, AVFrame* frame) {
     Napi::Object obj = constructor.New({});
+    if (obj.IsEmpty()) return obj;
     VideoFrameNative* instance = Napi::ObjectWrap<VideoFrameNative>::Unwrap(obj);
+    if (!instance) return Napi::Object();
     instance->frame_ = frame;
     instance->ownsFrame_ = true;
     return obj;

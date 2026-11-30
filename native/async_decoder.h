@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <thread>
 #include <atomic>
+#include "frame.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -20,12 +21,7 @@ struct DecodeJob {
     bool isKeyframe;
     int64_t timestamp;
     int64_t duration;
-    bool isFlush;
-};
-
-// Error reported from the worker thread back to JS.
-struct DecodeResult {
-    std::string errorMessage;
+    Napi::ThreadSafeFunction flush;
 };
 
 class VideoDecoderAsync : public Napi::ObjectWrap<VideoDecoderAsync> {
@@ -49,12 +45,21 @@ private:
 
     // Process a single decode job (runs on worker thread)
     void ProcessDecode(DecodeJob& job);
-    void ProcessFlush();
+    void ProcessFlush(Napi::ThreadSafeFunction flush);
+    int ReceiveFrames();
+    void EmitError(int error);
+
+    struct Output {
+        DecodedFramePtr frame;
+        Napi::ThreadSafeFunction flush;
+        int error = 0;
+    };
+    static void DeliverOutput(Napi::Env env, Napi::Function callback, void*, Output* output);
+    bool QueueOutput(Output output);
 
     // Thread-safe functions for callbacks to JS
-    Napi::ThreadSafeFunction tsfnOutput_;
+    Napi::TypedThreadSafeFunction<void, Output, DeliverOutput> tsfnOutput_;
     Napi::ThreadSafeFunction tsfnError_;
-    Napi::ThreadSafeFunction tsfnFlush_;
 
     // Worker thread
     std::thread workerThread_;
@@ -70,9 +75,6 @@ private:
     std::queue<DecodeJob> jobQueue_;
     std::mutex queueMutex_;
     std::condition_variable queueCV_;
-
-    // Flush synchronization
-    std::atomic<bool> flushPending_{false};
 
     // FFmpeg context (owned/accessed by worker thread after configure)
     AVCodecContext* codecCtx_;

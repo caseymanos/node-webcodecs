@@ -147,6 +147,10 @@ void VideoDecoderNative::Decode(const Napi::CallbackInfo& info) {
 
     // Create packet from data
     AVPacket* packet = av_packet_alloc();
+    if (!packet) {
+        EmitError(env, "Failed to allocate packet");
+        return;
+    }
     packet->data = data.Data();
     packet->size = data.Length();
     packet->pts = timestamp;
@@ -157,37 +161,28 @@ void VideoDecoderNative::Decode(const Napi::CallbackInfo& info) {
         packet->flags |= AV_PKT_FLAG_KEY;
     }
 
-    // Send packet to decoder
     int ret = avcodec_send_packet(codecCtx_, packet);
+    av_packet_free(&packet);
+    if (ret >= 0) {
+        ret = ReceiveFrames(env);
+        if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) return;
+    }
     if (ret < 0) {
         char errBuf[256];
         av_strerror(ret, errBuf, sizeof(errBuf));
         EmitError(env, std::string("Decode error: ") + errBuf);
-        av_packet_free(&packet);
-        return;
     }
+}
 
-    // Receive decoded frames
-    AVFrame* frame = av_frame_alloc();
-    while (ret >= 0) {
-        ret = avcodec_receive_frame(codecCtx_, frame);
-        if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) {
-            break;
-        } else if (ret < 0) {
-            char errBuf[256];
-            av_strerror(ret, errBuf, sizeof(errBuf));
-            EmitError(env, std::string("Decode error: ") + errBuf);
-            break;
-        }
-
-        // Clone frame and emit
-        AVFrame* outputFrame = av_frame_clone(frame);
-        VideoFrameNative::EmitDecoded(env, outputCallback_.Value(), outputFrame);
-        av_frame_unref(frame);
+int VideoDecoderNative::ReceiveFrames(Napi::Env env) {
+    while (codecCtx_) {
+        DecodedFramePtr frame(av_frame_alloc());
+        if (!frame) return AVERROR(ENOMEM);
+        int ret = avcodec_receive_frame(codecCtx_, frame.get());
+        if (ret < 0) return ret;
+        VideoFrameNative::EmitDecoded(env, outputCallback_.Value(), std::move(frame));
     }
-
-    av_frame_free(&frame);
-    av_packet_free(&packet);
+    return AVERROR_EOF;
 }
 
 void VideoDecoderNative::EmitError(Napi::Env env, const std::string& message) {
@@ -197,22 +192,17 @@ void VideoDecoderNative::EmitError(Napi::Env env, const std::string& message) {
 Napi::Value VideoDecoderNative::Flush(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
 
-    // Flush decoder by sending NULL packet
-    if (configured_ && codecCtx_) {
-        avcodec_send_packet(codecCtx_, nullptr);
-
-        AVFrame* frame = av_frame_alloc();
-        int ret;
-        while ((ret = avcodec_receive_frame(codecCtx_, frame)) >= 0) {
-            AVFrame* outputFrame = av_frame_clone(frame);
-            VideoFrameNative::EmitDecoded(env, outputCallback_.Value(), outputFrame);
-            av_frame_unref(frame);
-        }
-        av_frame_free(&frame);
-    }
-
-    // Return promise that resolves when queue is empty
     Napi::Function callback = info[0].As<Napi::Function>();
+    if (configured_ && codecCtx_) {
+        int ret = avcodec_send_packet(codecCtx_, nullptr);
+        if (ret >= 0) ret = ReceiveFrames(env);
+        if (ret < 0 && ret != AVERROR_EOF) {
+            char errBuf[256];
+            av_strerror(ret, errBuf, sizeof(errBuf));
+            callback.Call({ Napi::Error::New(env, errBuf).Value() });
+            return env.Undefined();
+        }
+    }
     callback.Call({ env.Null() });
 
     return env.Undefined();
