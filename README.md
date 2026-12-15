@@ -288,7 +288,23 @@ encoder.configure({
 });
 ```
 
-Benchmark results show async mode allows **3100% more event loop iterations** compared to sync mode, meaning your HTTP servers, timers, and I/O operations continue running smoothly during encoding.
+The async worker reports completion after it processes an input. Use `encodeQueueSize` and the `dequeue` event to limit memory and queueing latency. A codec may retain additional frames internally. Close frames after submission and await `flush()` before closing the codec.
+
+```javascript
+for await (const frame of frames) {
+  try {
+    if (encoder.encodeQueueSize >= 6) {
+      await new Promise(resolve => encoder.addEventListener('dequeue', resolve, { once: true }));
+    }
+    encoder.encode(frame);
+  } finally {
+    frame.close();
+  }
+}
+await encoder.flush();
+```
+
+The example assumes a single producer. Choose a queue depth for your workload and handle codec errors or cancellation in your application.
 
 ## Use with Mediabunny
 
@@ -311,20 +327,15 @@ for await (const sample of sink.samples()) {
 }
 ```
 
-Measured against `@mediabunny/server` (NodeAV backend) on the same 1080p file: ~7x faster full-file decode, identical pixels, and 1.5x faster resize transcodes. `node-webcodecs/mediabunny` registers a `VideoSample` transformer covering plain resizing (`fit: 'fill'`, or `contain`/`cover` with matching aspect ratio); rotation and cropping are not yet handled.
+The native transformer scales square-pixel samples, supports integer crop rectangles and center-crops with `fit: 'cover'`. For example, `await sample.transform({ width: 224, height: 224, fit: 'cover' })` creates a square input for a vision model. Close the returned sample when finished. Rotation, flipping and letterboxing require another transformer or canvas.
 
 ## Performance
 
-Decoding is multithreaded (FFmpeg auto-detects core count) and decoded frames are delivered zero-copy. Measured at 1080p over 150 frames on an Apple M4 Pro (v1.1.4, software codecs):
+Video frames use reference-counted native storage. Clones share the underlying pixels, while construction from a caller buffer snapshots the data. Conversion and resizing reuse separate scaler contexts per Node environment. Single-frame processing is synchronous even when encoding and decoding run on worker threads.
 
-| Operation | Throughput |
-|-----------|-----------|
-| H.264 decode | ~1,800 fps |
-| VP9 decode | ~1,570 fps |
-| VP9 encode | ~49 fps |
-| H.264 encode (VideoToolbox) | ~220 fps |
+Realtime software H.264 and VP9 use bounded parallelism within frames. Output bytes can differ with thread count. Successful video capability checks are cached for one second, up to 64 configurations. Each configure call still opens the codec.
 
-Relative to v1.0.0 this is 3–6× faster decoding and ~3× faster VP9 encoding.
+See the [benchmark guide](benchmark/README.md) for the reproducible A/B runner and the difference between throughput, queue latency and CPU time.
 
 ### Audio Codecs
 

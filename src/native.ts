@@ -28,6 +28,12 @@ const staticPackage = `@node-webcodecs/static-${process.platform}-${process.arch
 
 let loadedVariant: NativeVariant | undefined;
 
+// Earlier binaries accept different audio buffers and async callback arguments.
+// Pair the wrapper with a matching build instead of hanging on the first flush.
+function verifyBinding(binding: any): void {
+  if (binding?.bindingApi !== 2) throw new Error('Outdated native binding. Run npm run build:native.');
+}
+
 function loadNodeGypBuild(requireSource: boolean): any {
   const resolved = nodeGypBuild.path(packageRoot);
   const isPrebuild = resolved.includes(`${path.sep}prebuilds${path.sep}`);
@@ -36,6 +42,7 @@ function loadNodeGypBuild(requireSource: boolean): any {
   }
   // eslint-disable-next-line @typescript-eslint/no-var-requires
   const binding = require(resolved);
+  verifyBinding(binding);
   loadedVariant = isPrebuild ? 'dynamic' : 'source';
   return binding;
 }
@@ -43,6 +50,7 @@ function loadNodeGypBuild(requireSource: boolean): any {
 function loadStatic(): any {
   // eslint-disable-next-line @typescript-eslint/no-var-requires
   const binding = require(staticPackage);
+  verifyBinding(binding);
   loadedVariant = 'static';
   return binding;
 }

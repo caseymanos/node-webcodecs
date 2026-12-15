@@ -16,8 +16,6 @@ public:
     ~VideoDecoderNative();
 
 private:
-    static Napi::FunctionReference constructor;
-
     void Configure(const Napi::CallbackInfo& info);
     void Decode(const Napi::CallbackInfo& info);
     Napi::Value Flush(const Napi::CallbackInfo& info);
@@ -29,9 +27,6 @@ private:
 
     AVCodecContext* codecCtx_;
     const AVCodec* codec_;
-
-    Napi::FunctionReference outputCallback_;
-    Napi::FunctionReference errorCallback_;
 
     bool configured_;
 };

@@ -8,6 +8,7 @@ import { BufferSource, DOMRectReadOnly, DOMException } from './types';
 
 export type VideoPixelFormat =
   | 'I420'
+  | 'I420P10'
   | 'I420A'
   | 'I422'
   | 'I444'
@@ -57,7 +58,8 @@ export interface VideoFrameCopyToOptions {
 }
 
 // Load native addon
-import { native } from './native';
+import { native, getNativeVariant } from './native';
+import { view } from './buffers';
 
 export class VideoFrame {
   private _native: any;
@@ -135,34 +137,14 @@ export class VideoFrame {
         throw new TypeError('timestamp is required');
       }
 
-      // Convert BufferSource to Uint8Array
-      let buffer: Uint8Array;
-      if (dataOrImage instanceof ArrayBuffer) {
-        buffer = new Uint8Array(dataOrImage);
-      } else {
-        buffer = new Uint8Array(
-          (dataOrImage as ArrayBufferView).buffer,
-          (dataOrImage as ArrayBufferView).byteOffset,
-          (dataOrImage as ArrayBufferView).byteLength
-        );
+      const buffer = view(dataOrImage);
+      const { codedWidth: w, codedHeight: h, format } = bufferInit;
+      if (!Number.isInteger(w) || !Number.isInteger(h) || w < 1 || h < 1 ||
+          w > 0x7fffffff || h > 0x7fffffff ||
+          buffer.length < this._calculateFormatSize(format, w, h)) {
+        throw new TypeError('Invalid dimensions or insufficient frame data');
       }
-
-      // Try to create native frame if available
-      if (native) {
-        try {
-          this._native = native.createVideoFrame(
-            Buffer.from(buffer),
-            bufferInit.format,
-            bufferInit.codedWidth,
-            bufferInit.codedHeight
-          );
-        } catch (e) {
-          // Fall back to JS-only mode
-          this._native = null;
-        }
-      }
-
-      // Buffer copy only needed as a fallback when there's no native frame
+      this._native = getNativeVariant() ? native.createVideoFrame(buffer, format, w, h) : null;
       this._buffer = this._native ? null : new Uint8Array(buffer);
 
       this._format = bufferInit.format;
@@ -206,20 +188,20 @@ export class VideoFrame {
     frame._native = nativeFrame;
     frame._buffer = null;
     frame._closed = false;
-    frame._format = nativeFrame.format || 'I420';
+    frame._format = nativeFrame.format || 'RGBA';
     frame._codedWidth = nativeFrame.width;
     frame._codedHeight = nativeFrame.height;
-    frame._displayWidth = nativeFrame.width;
-    frame._displayHeight = nativeFrame.height;
+    frame._displayWidth = frame._codedWidth;
+    frame._displayHeight = frame._codedHeight;
     frame._timestamp = timestamp;
     frame._duration = duration ?? null;
     frame._colorSpace = new VideoColorSpace({
       primaries: 'bt709',
       transfer: 'bt709',
       matrix: 'bt709',
-      fullRange: false,
+      fullRange: nativeFrame.fullRange,
     });
-    frame._visibleRect = new DOMRectReadOnly(0, 0, nativeFrame.width, nativeFrame.height);
+    frame._visibleRect = new DOMRectReadOnly(0, 0, frame._codedWidth, frame._codedHeight);
     return frame;
   }
 
@@ -227,13 +209,17 @@ export class VideoFrame {
    * Scale to new dimensions with FFmpeg's threaded scaler, preserving pixel
    * format and color space (internal use only).
    */
-  _scale(width: number, height: number): VideoFrame {
+  _scale(width: number, height: number, crop?: {
+    left: number; top: number; width: number; height: number;
+  }): VideoFrame {
     this._assertNotClosed();
     if (!this._native) {
       throw new DOMException('No native frame to scale', 'InvalidStateError');
     }
+    if (!crop && width === this.codedWidth && height === this.codedHeight) return this.clone();
     const scaled = VideoFrame._adopt(
-      this._native.scale(width, height),
+      crop ? this._native.scale(width, height, crop.left, crop.top, crop.width, crop.height)
+        : this._native.scale(width, height),
       this._timestamp,
       this._duration ?? undefined
     );
@@ -272,15 +258,16 @@ export class VideoFrame {
       case 'BGRX':
         return width * height * 4;
       case 'I420':
-        return Math.floor(width * height * 1.5);
+      case 'NV12':
+        return width * height + 2 * Math.ceil(width / 2) * Math.ceil(height / 2);
+      case 'I420P10':
+        return 2 * (width * height + 2 * Math.ceil(width / 2) * Math.ceil(height / 2));
       case 'I420A':
-        return width * height * 2;
+        return 2 * width * height + 2 * Math.ceil(width / 2) * Math.ceil(height / 2);
       case 'I422':
-        return width * height * 2;
+        return (width + 2 * Math.ceil(width / 2)) * height;
       case 'I444':
         return width * height * 3;
-      case 'NV12':
-        return Math.floor(width * height * 1.5);
       default:
         return width * height * 4;
     }
@@ -292,19 +279,11 @@ export class VideoFrame {
   async copyTo(destination: BufferSource, options?: VideoFrameCopyToOptions): Promise<PlaneLayout[]> {
     this._assertNotClosed();
 
-    let dest: Uint8Array;
-    if (destination instanceof ArrayBuffer) {
-      dest = new Uint8Array(destination);
-    } else {
-      dest = new Uint8Array(
-        (destination as ArrayBufferView).buffer,
-        (destination as ArrayBufferView).byteOffset,
-        (destination as ArrayBufferView).byteLength
-      );
-    }
-
+    const dest = view(destination);
     if (this._native) {
-      this._native.copyTo(Buffer.from(dest.buffer, dest.byteOffset, dest.byteLength), options);
+      // Unmapped decoder formats (e.g. RGB24 PNG) have an RGBA public view.
+      this._native.copyTo(dest, this._format === 'RGBA' && !options?.format
+        ? { ...options, format: 'RGBA' } : options);
     } else if (this._buffer) {
       // Copy from stored buffer
       const size = Math.min(dest.byteLength, this._buffer.byteLength);
@@ -354,32 +333,41 @@ export class VideoFrame {
       case 'BGRA':
       case 'BGRX':
         return [{ offset: 0, stride: width * 4 }];
+      case 'I420P10': {
+        const ySize = 2 * width * height;
+        const stride = 2 * Math.ceil(width / 2);
+        return [
+          { offset: 0, stride: width * 2 },
+          { offset: ySize, stride },
+          { offset: ySize + stride * Math.ceil(height / 2), stride },
+        ];
+      }
       case 'I420': {
         const ySize = width * height;
-        const uvSize = Math.floor((width / 2) * (height / 2));
+        const uvSize = Math.ceil(width / 2) * Math.ceil(height / 2);
         return [
           { offset: 0, stride: width },
-          { offset: ySize, stride: Math.floor(width / 2) },
-          { offset: ySize + uvSize, stride: Math.floor(width / 2) },
+          { offset: ySize, stride: Math.ceil(width / 2) },
+          { offset: ySize + uvSize, stride: Math.ceil(width / 2) },
         ];
       }
       case 'I420A': {
         const ySize = width * height;
-        const uvSize = Math.floor((width / 2) * (height / 2));
+        const uvSize = Math.ceil(width / 2) * Math.ceil(height / 2);
         return [
           { offset: 0, stride: width },
-          { offset: ySize, stride: Math.floor(width / 2) },
-          { offset: ySize + uvSize, stride: Math.floor(width / 2) },
+          { offset: ySize, stride: Math.ceil(width / 2) },
+          { offset: ySize + uvSize, stride: Math.ceil(width / 2) },
           { offset: ySize + 2 * uvSize, stride: width },
         ];
       }
       case 'I422': {
         const ySize = width * height;
-        const uvSize = Math.floor((width / 2) * height);
+        const uvSize = Math.ceil(width / 2) * height;
         return [
           { offset: 0, stride: width },
-          { offset: ySize, stride: Math.floor(width / 2) },
-          { offset: ySize + uvSize, stride: Math.floor(width / 2) },
+          { offset: ySize, stride: Math.ceil(width / 2) },
+          { offset: ySize + uvSize, stride: Math.ceil(width / 2) },
         ];
       }
       case 'I444': {
@@ -394,7 +382,7 @@ export class VideoFrame {
         const ySize = width * height;
         return [
           { offset: 0, stride: width },
-          { offset: ySize, stride: width },
+          { offset: ySize, stride: 2 * Math.ceil(width / 2) },
         ];
       }
       default:

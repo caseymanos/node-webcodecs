@@ -1,10 +1,8 @@
+#include "encoder_restart.h"
 #include "async_encoder.h"
-#include "env_state.h"
 #include "frame.h"
 #include "color.h"
 #include "svc.h"
-
-Napi::FunctionReference VideoEncoderAsync::constructor;
 
 Napi::Object VideoEncoderAsync::Init(Napi::Env env, Napi::Object exports) {
     Napi::Function func = DefineClass(env, "VideoEncoderAsync", {
@@ -15,9 +13,6 @@ Napi::Object VideoEncoderAsync::Init(Napi::Env env, Napi::Object exports) {
         InstanceMethod("close", &VideoEncoderAsync::Close),
     });
 
-    constructor = Napi::Persistent(func);
-    constructor.SuppressDestruct();
-
     exports.Set("VideoEncoderAsync", func);
     return exports;
 }
@@ -26,7 +21,6 @@ VideoEncoderAsync::VideoEncoderAsync(const Napi::CallbackInfo& info)
     : Napi::ObjectWrap<VideoEncoderAsync>(info)
     , codecCtx_(nullptr)
     , codec_(nullptr)
-    , swsCtx_(nullptr)
     , hwType_(HWAccel::Type::None)
     , hwDeviceCtx_(nullptr)
     , hwFramesCtx_(nullptr)
@@ -42,78 +36,13 @@ VideoEncoderAsync::VideoEncoderAsync(const Napi::CallbackInfo& info)
     , temporalLayers_(1)
     , latencyMode_("quality") {
 
-    Napi::Env env = info.Env();
-
-    if (info.Length() < 2) {
-        Napi::TypeError::New(env, "Expected 2 callbacks").ThrowAsJavaScriptException();
-        return;
-    }
-
-    // Create thread-safe functions for callbacks
-    tsfnOutput_ = Napi::ThreadSafeFunction::New(
-        env,
-        info[0].As<Napi::Function>(),
-        "VideoEncoderAsyncOutput",
-        0,  // Unlimited queue
-        1   // 1 initial thread
-    );
-
-    tsfnError_ = Napi::ThreadSafeFunction::New(
-        env,
-        info[1].As<Napi::Function>(),
-        "VideoEncoderAsyncError",
-        0,
-        1
-    );
-
-    // Don't hold the event loop open when idle; a pending flush() holds it
-    // via tsfnFlush_ instead, so awaited work still completes
-    tsfnOutput_.Unref(env);
-    tsfnError_.Unref(env);
-
-    // Fires on the JS thread after the worker finishes each job, so the
-    // in-flight ref count and event-loop ref are only touched on one thread
-    tsfnJobDone_ = Napi::ThreadSafeFunction::New(
-        env,
-        Napi::Function::New(env, [](const Napi::CallbackInfo&) {}),
-        "VideoEncoderAsyncJobDone",
-        0,
-        1
-    );
-    tsfnJobDone_.Unref(env);
-}
-
-// Hold the event loop open while jobs are in flight (JS thread only)
-void VideoEncoderAsync::JobSubmitted(Napi::Env env) {
-    if (activeJobs_++ == 0) {
-        tsfnOutput_.Ref(env);
-        // pin the wrapper so queued job-done callbacks (which capture this)
-        // can never outlive the instance
-        Ref();
-    }
-}
-
-void VideoEncoderAsync::JobFinished(Napi::Env env) {
-    if (activeJobs_ > 0 && --activeJobs_ == 0) {
-        tsfnOutput_.Unref(env);
-        Unref();
-    }
+    worker_.init(info);
 }
 
 VideoEncoderAsync::~VideoEncoderAsync() {
-    // Signal worker to stop
-    running_ = false;
-    queueCV_.notify_all();
-
-    // Wait for worker thread to finish
-    if (workerThread_.joinable()) {
-        workerThread_.join();
-    }
-
+    worker_.stop();
     // Clean up FFmpeg resources
-    if (swsCtx_) {
-        sws_freeContext(swsCtx_);
-    }
+
     if (hwFramesCtx_) {
         av_buffer_unref(&hwFramesCtx_);
     }
@@ -123,14 +52,6 @@ VideoEncoderAsync::~VideoEncoderAsync() {
     if (codecCtx_) {
         avcodec_free_context(&codecCtx_);
     }
-
-    // Release thread-safe functions unless env teardown already finalized them
-    if (!nwc_env_teardown.load()) {
-        if (tsfnOutput_) tsfnOutput_.Release();
-        if (tsfnError_) tsfnError_.Release();
-        if (tsfnFlush_) tsfnFlush_.Release();
-        if (tsfnJobDone_) tsfnJobDone_.Release();
-    }
 }
 
 void VideoEncoderAsync::configureEncoderOptions(const std::string& encoderName, const std::string& latencyMode) {
@@ -138,7 +59,9 @@ void VideoEncoderAsync::configureEncoderOptions(const std::string& encoderName, 
 
     // Global realtime optimizations
     if (isRealtime) {
-        codecCtx_->thread_count = 1;
+        // x264's zero-latency tune parallelizes slices within one frame.
+        codecCtx_->thread_count = (encoderName == "libx264" || encoderName == "libvpx-vp9")
+            ? std::clamp(height_ / 180, 1, 8) : 1;
         codecCtx_->thread_type = 0;
         codecCtx_->delay = 0;
         codecCtx_->max_b_frames = 0;
@@ -547,288 +470,56 @@ void VideoEncoderAsync::Configure(const Napi::CallbackInfo& info) {
 
     configured_ = true;
 
-    // Start worker thread
-    running_ = true;
-    workerThread_ = std::thread(&VideoEncoderAsync::WorkerThread, this);
+    worker_.start([this](CodecJob& job, CodecResult& result) { process(job, result); });
 }
 
-void VideoEncoderAsync::WorkerThread() {
-    while (running_) {
-        EncodeJob job;
-
-        {
-            std::unique_lock<std::mutex> lock(queueMutex_);
-            queueCV_.wait(lock, [this] {
-                return !jobQueue_.empty() || !running_;
-            });
-
-            if (!running_ && jobQueue_.empty()) {
-                break;
-            }
-
-            if (jobQueue_.empty()) {
-                continue;
-            }
-
-            job = std::move(jobQueue_.front());
-            jobQueue_.pop();
+void VideoEncoderAsync::process(CodecJob& job, CodecResult& result) {
+    // A realtime codec with no delayed output needs no EOF/reset cycle.
+    if (job.flush() && delayed_ == 0) return;
+    if (job.frame) {
+        if (drained_) {
+            int rc = restartEncoder(codecCtx_, codec_);
+            if (rc < 0) { result.fail("Encoder restart", rc); return; }
+            drained_ = false;
         }
-
-        if (job.isFlush) {
-            ProcessFlush();
-        } else {
-            ProcessEncode(job);
+        auto target = codecCtx_->pix_fmt;
+        if (target == AV_PIX_FMT_VAAPI || target == AV_PIX_FMT_NONE) target = AV_PIX_FMT_YUV420P;
+        auto* src = job.frame.get();
+        if (src->format != target || src->width != width_ || src->height != height_) {
+            FramePtr out(av_frame_alloc());
+            if (!out) { result.fail("Frame allocation", AVERROR(ENOMEM)); return; }
+            out->format = target;
+            out->width = width_;
+            out->height = height_;
+            int rc = av_frame_get_buffer(out.get(), 0);
+            if (rc >= 0) rc = scaler_.run(out.get(), src);
+            if (rc < 0) { result.fail("Frame conversion", rc); return; }
+            out->pts = src->pts;
+            out->pict_type = src->pict_type;
+            job.frame = std::move(out);
         }
-
-        tsfnJobDone_.NonBlockingCall([this](Napi::Env env, Napi::Function) {
-            JobFinished(env);
-        });
     }
-}
-
-void VideoEncoderAsync::ProcessEncode(EncodeJob& job) {
-    if (!codecCtx_) {
-        if (job.frame) {
-            av_frame_free(&job.frame);
+    int rc = avcodec_send_frame(codecCtx_, job.frame.get());
+    if (rc < 0) { result.fail("Encode", rc); return; }
+    if (job.frame) ++delayed_;
+    for (;;) {
+        Packet packet(av_packet_alloc());
+        if (!packet) { result.fail("Packet allocation", AVERROR(ENOMEM)); return; }
+        rc = avcodec_receive_packet(codecCtx_, packet.get());
+        if (rc == AVERROR(EAGAIN) || rc == AVERROR_EOF) break;
+        if (rc < 0) { result.fail("Encode", rc); return; }
+        if ((packet->flags & AV_PKT_FLAG_KEY) && codecCtx_->extradata_size > 0) {
+            result.extra.assign(codecCtx_->extradata, codecCtx_->extradata + codecCtx_->extradata_size);
         }
-        return;
+        result.packets.push_back(std::move(packet));
+        --delayed_;
     }
-
-    AVFrame* srcFrame = job.frame;
-
-    // Determine target pixel format
-    AVPixelFormat targetFormat = codecCtx_->pix_fmt;
-    if (targetFormat == AV_PIX_FMT_VAAPI || targetFormat == AV_PIX_FMT_NONE) {
-        targetFormat = AV_PIX_FMT_YUV420P;
+    if (job.flush()) {
+        delayed_ = 0;
+        // A drained x264 lookahead worker cannot resume even on builds
+        // advertising flush support. Reopen lazily for the next input.
+        drained_ = true;
     }
-
-    // Check for alpha
-    bool inputHasAlpha = (srcFrame->format == AV_PIX_FMT_RGBA ||
-                          srcFrame->format == AV_PIX_FMT_BGRA ||
-                          srcFrame->format == AV_PIX_FMT_YUVA420P);
-
-    if (alpha_ && inputHasAlpha && targetFormat == AV_PIX_FMT_YUV420P) {
-        targetFormat = AV_PIX_FMT_YUVA420P;
-    }
-
-    // Clone and convert frame
-    AVFrame* frame = av_frame_alloc();
-    frame->format = targetFormat;
-    frame->width = width_;
-    frame->height = height_;
-    frame->pts = job.timestamp;
-
-    int ret = av_frame_get_buffer(frame, 0);
-    if (ret < 0) {
-        av_frame_free(&frame);
-        av_frame_free(&srcFrame);
-
-        EncodeResult result;
-        result.isError = true;
-        result.errorMessage = "Failed to allocate frame buffer";
-
-        tsfnError_.BlockingCall(&result, [](Napi::Env env, Napi::Function fn, EncodeResult* res) {
-            fn.Call({ Napi::String::New(env, res->errorMessage) });
-        });
-        return;
-    }
-
-    // Convert if needed
-    if (srcFrame->format != targetFormat ||
-        srcFrame->width != width_ ||
-        srcFrame->height != height_) {
-
-        if (!swsCtx_) {
-            // sws_getContext is single-threaded; build via sws_alloc_context so
-            // conversion can use all cores (threads=0 -> auto, FFmpeg 5.1+)
-            swsCtx_ = sws_alloc_context();
-            av_opt_set_int(swsCtx_, "srcw", srcFrame->width, 0);
-            av_opt_set_int(swsCtx_, "srch", srcFrame->height, 0);
-            av_opt_set_int(swsCtx_, "src_format", srcFrame->format, 0);
-            av_opt_set_int(swsCtx_, "dstw", width_, 0);
-            av_opt_set_int(swsCtx_, "dsth", height_, 0);
-            av_opt_set_int(swsCtx_, "dst_format", targetFormat, 0);
-            av_opt_set_int(swsCtx_, "sws_flags", SWS_BILINEAR, 0);
-            av_opt_set_int(swsCtx_, "threads", 0, 0);
-            if (sws_init_context(swsCtx_, nullptr, nullptr) < 0) {
-                sws_freeContext(swsCtx_);
-                swsCtx_ = nullptr;
-            }
-        }
-
-        if (swsCtx_) {
-            sws_scale_frame(swsCtx_, frame, srcFrame);
-        }
-        // Free source frame after conversion
-        av_frame_free(&srcFrame);
-    } else {
-        // OPTIMIZATION: Use av_frame_ref for zero-copy when formats match exactly
-        // This just increments the reference count instead of copying data
-        av_frame_free(&frame);  // Free the pre-allocated frame
-        frame = av_frame_alloc();
-        if (!frame) {
-            av_frame_free(&srcFrame);
-            EncodeResult result;
-            result.isError = true;
-            result.errorMessage = "Failed to allocate frame for reference";
-            tsfnError_.BlockingCall(&result, [](Napi::Env env, Napi::Function fn, EncodeResult* res) {
-                fn.Call({ Napi::String::New(env, res->errorMessage) });
-            });
-            return;
-        }
-        int ref_ret = av_frame_ref(frame, srcFrame);
-        av_frame_free(&srcFrame);  // Free source after reference
-        if (ref_ret < 0) {
-            av_frame_free(&frame);
-            EncodeResult result;
-            result.isError = true;
-            result.errorMessage = "Failed to reference frame";
-            tsfnError_.BlockingCall(&result, [](Napi::Env env, Napi::Function fn, EncodeResult* res) {
-                fn.Call({ Napi::String::New(env, res->errorMessage) });
-            });
-            return;
-        }
-        frame->pts = job.timestamp;  // Set the timestamp on the referenced frame
-    }
-
-    // Set keyframe flag
-    if (job.forceKeyframe) {
-        frame->pict_type = AV_PICTURE_TYPE_I;
-    }
-
-    // Send frame to encoder
-    ret = avcodec_send_frame(codecCtx_, frame);
-    av_frame_free(&frame);
-
-    if (ret < 0) {
-        char errBuf[256];
-        av_strerror(ret, errBuf, sizeof(errBuf));
-
-        EncodeResult result;
-        result.isError = true;
-        result.errorMessage = std::string("Encode error: ") + errBuf;
-
-        tsfnError_.BlockingCall(&result, [](Napi::Env env, Napi::Function fn, EncodeResult* res) {
-            fn.Call({ Napi::String::New(env, res->errorMessage) });
-        });
-        return;
-    }
-
-    // Receive encoded packets
-    AVPacket* packet = av_packet_alloc();
-    while (ret >= 0) {
-        ret = avcodec_receive_packet(codecCtx_, packet);
-        if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) {
-            break;
-        } else if (ret < 0) {
-            break;
-        }
-
-        // Create result
-        EncodeResult* result = new EncodeResult();
-        result->data.assign(packet->data, packet->data + packet->size);
-        result->isKeyframe = (packet->flags & AV_PKT_FLAG_KEY) != 0;
-        result->pts = packet->pts;
-        result->duration = packet->duration;
-        result->isError = false;
-        result->isFlushComplete = false;
-
-        // Include extradata for keyframes
-        if (result->isKeyframe && codecCtx_->extradata && codecCtx_->extradata_size > 0) {
-            result->extradata.assign(codecCtx_->extradata, codecCtx_->extradata + codecCtx_->extradata_size);
-            result->hasExtradata = true;
-        } else {
-            result->hasExtradata = false;
-        }
-
-        // Call JS callback
-        tsfnOutput_.BlockingCall(result, [](Napi::Env env, Napi::Function fn, EncodeResult* res) {
-            Napi::Buffer<uint8_t> buffer = Napi::Buffer<uint8_t>::Copy(
-                env, res->data.data(), res->data.size());
-
-            Napi::Value extradataValue = env.Undefined();
-            if (res->hasExtradata) {
-                extradataValue = Napi::Buffer<uint8_t>::Copy(
-                    env, res->extradata.data(), res->extradata.size());
-            }
-
-            fn.Call({
-                buffer,
-                Napi::Boolean::New(env, res->isKeyframe),
-                Napi::Number::New(env, static_cast<double>(res->pts)),
-                Napi::Number::New(env, static_cast<double>(res->duration)),
-                extradataValue,
-                env.Undefined()  // alphaSideData (not supported in async yet)
-            });
-
-            delete res;
-        });
-
-        av_packet_unref(packet);
-    }
-    av_packet_free(&packet);
-}
-
-void VideoEncoderAsync::ProcessFlush() {
-    if (!codecCtx_) {
-        flushPending_ = false;
-        flushCV_.notify_all();
-        return;
-    }
-
-    // Send NULL frame to flush
-    avcodec_send_frame(codecCtx_, nullptr);
-
-    AVPacket* packet = av_packet_alloc();
-    int ret;
-    while ((ret = avcodec_receive_packet(codecCtx_, packet)) >= 0) {
-        EncodeResult* result = new EncodeResult();
-        result->data.assign(packet->data, packet->data + packet->size);
-        result->isKeyframe = (packet->flags & AV_PKT_FLAG_KEY) != 0;
-        result->pts = packet->pts;
-        result->duration = packet->duration;
-        result->isError = false;
-        result->isFlushComplete = false;
-        result->hasExtradata = false;
-
-        // Use NonBlockingCall to prevent deadlock in resource-constrained environments
-        // (CI, serverless, containers) where the JS event loop may be starved
-        tsfnOutput_.NonBlockingCall(result, [](Napi::Env env, Napi::Function fn, EncodeResult* res) {
-            Napi::Buffer<uint8_t> buffer = Napi::Buffer<uint8_t>::Copy(
-                env, res->data.data(), res->data.size());
-
-            fn.Call({
-                buffer,
-                Napi::Boolean::New(env, res->isKeyframe),
-                Napi::Number::New(env, static_cast<double>(res->pts)),
-                Napi::Number::New(env, static_cast<double>(res->duration)),
-                env.Undefined(),
-                env.Undefined()
-            });
-
-            delete res;
-        });
-
-        av_packet_unref(packet);
-    }
-    av_packet_free(&packet);
-
-    // Draining puts the codec in EOF state; per WebCodecs spec the encoder
-    // must accept new frames after flush(), so reset it
-    avcodec_flush_buffers(codecCtx_);
-
-    // Signal flush complete using NonBlockingCall to prevent deadlock
-    if (tsfnFlush_) {
-        tsfnFlush_.NonBlockingCall([](Napi::Env env, Napi::Function fn) {
-            fn.Call({ env.Null() });
-        });
-        // Queued call still runs; releasing lets the event loop drain after it
-        tsfnFlush_.Release();
-        tsfnFlush_ = Napi::ThreadSafeFunction();
-    }
-
-    flushPending_ = false;
-    flushCV_.notify_all();
 }
 
 void VideoEncoderAsync::Encode(const Napi::CallbackInfo& info) {
@@ -858,97 +549,24 @@ void VideoEncoderAsync::Encode(const Napi::CallbackInfo& info) {
         return;
     }
 
-    EncodeJob job{frameCopy, timestamp, forceKeyframe, false};
-
-    {
-        std::lock_guard<std::mutex> lock(queueMutex_);
-        jobQueue_.push(std::move(job));
-    }
-    queueCV_.notify_one();
-    JobSubmitted(env);
+    frameCopy->pts = timestamp;
+    frameCopy->pict_type = forceKeyframe ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
+    worker_.submit({FramePtr(frameCopy), {}});
 }
 
 Napi::Value VideoEncoderAsync::Flush(const Napi::CallbackInfo& info) {
-    Napi::Env env = info.Env();
-
-    if (!configured_) {
-        Napi::Function callback = info[0].As<Napi::Function>();
-        callback.Call({ env.Null() });
-        return env.Undefined();
-    }
-
-    // Create thread-safe function for flush callback
-    Napi::Function callback = info[0].As<Napi::Function>();
-    if (tsfnFlush_) tsfnFlush_.Release();  // stale handle from an unresolved earlier flush
-    tsfnFlush_ = Napi::ThreadSafeFunction::New(
-        env,
-        callback,
-        "VideoEncoderAsyncFlush",
-        0,
-        1
-    );
-
-    flushPending_ = true;
-
-    // Queue flush job
-    EncodeJob job{nullptr, 0, false, true};
-
-    {
-        std::lock_guard<std::mutex> lock(queueMutex_);
-        jobQueue_.push(std::move(job));
-    }
-    queueCV_.notify_one();
-    JobSubmitted(env);
-
-    return env.Undefined();
+    if (configured_) worker_.submit({});
+    return info.Env().Undefined();
 }
 
 void VideoEncoderAsync::Reset(const Napi::CallbackInfo& info) {
-    // Wait for pending work to complete
-    {
-        std::unique_lock<std::mutex> lock(queueMutex_);
-        // Clear queue
-        while (!jobQueue_.empty()) {
-            EncodeJob& job = jobQueue_.front();
-            if (job.frame) {
-                av_frame_free(&job.frame);
-            }
-            jobQueue_.pop();
-        }
-    }
-
-    if (codecCtx_) {
-        avcodec_flush_buffers(codecCtx_);
-    }
+    Close(info);
 }
 
 void VideoEncoderAsync::Close(const Napi::CallbackInfo& info) {
-    // Stop worker thread
-    running_ = false;
-    queueCV_.notify_all();
-
-    if (workerThread_.joinable()) {
-        workerThread_.join();
-    }
-
-    // Clear queue
-    {
-        std::lock_guard<std::mutex> lock(queueMutex_);
-        while (!jobQueue_.empty()) {
-            EncodeJob& job = jobQueue_.front();
-            if (job.frame) {
-                av_frame_free(&job.frame);
-            }
-            jobQueue_.pop();
-        }
-    }
-
+    worker_.stop();
     // Clean up FFmpeg
-    if (swsCtx_) {
-        sws_freeContext(swsCtx_);
-        swsCtx_ = nullptr;
-    }
-
+    scaler_.reset();
     if (hwFramesCtx_) {
         av_buffer_unref(&hwFramesCtx_);
         hwFramesCtx_ = nullptr;
@@ -962,17 +580,6 @@ void VideoEncoderAsync::Close(const Napi::CallbackInfo& info) {
     if (codecCtx_) {
         avcodec_free_context(&codecCtx_);
         codecCtx_ = nullptr;
-    }
-
-    // Worker is joined, so no more calls are queued; release now and null the
-    // handles so the destructor doesn't touch already-finalized functions
-    if (tsfnOutput_) { tsfnOutput_.Release(); tsfnOutput_ = Napi::ThreadSafeFunction(); }
-    if (tsfnError_) { tsfnError_.Release(); tsfnError_ = Napi::ThreadSafeFunction(); }
-    if (tsfnFlush_) { tsfnFlush_.Release(); tsfnFlush_ = Napi::ThreadSafeFunction(); }
-    if (tsfnJobDone_) { tsfnJobDone_.Release(); tsfnJobDone_ = Napi::ThreadSafeFunction(); }
-    if (activeJobs_ > 0) {
-        activeJobs_ = 0;
-        Unref();  // balance the in-flight pin; queued JobFinished sees 0 and skips
     }
 
     configured_ = false;

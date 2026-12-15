@@ -3,6 +3,7 @@
  * Implements the W3C WebCodecs EncodedAudioChunk interface
  */
 
+import { snapshot, readBytes, view } from './buffers';
 import { BufferSource } from './types';
 
 export type EncodedAudioChunkType = 'key' | 'delta';
@@ -15,7 +16,9 @@ export interface EncodedAudioChunkInit {
 }
 
 export class EncodedAudioChunk {
-  private _data: Uint8Array;
+  private readonly _data: Buffer;
+
+  [readBytes](): Buffer { return this._data; }
 
   readonly type: EncodedAudioChunkType;
   readonly timestamp: number;
@@ -40,19 +43,7 @@ export class EncodedAudioChunk {
     this.timestamp = init.timestamp;
     this.duration = init.duration ?? null;
 
-    // Copy the data
-    let source: Uint8Array;
-    if (init.data instanceof ArrayBuffer) {
-      source = new Uint8Array(init.data);
-    } else {
-      source = new Uint8Array(
-        (init.data as ArrayBufferView).buffer,
-        (init.data as ArrayBufferView).byteOffset,
-        (init.data as ArrayBufferView).byteLength
-      );
-    }
-
-    this._data = new Uint8Array(source);
+    this._data = snapshot(init);
     this.byteLength = this._data.byteLength;
   }
 
@@ -60,17 +51,7 @@ export class EncodedAudioChunk {
    * Copy the encoded data to a destination buffer
    */
   copyTo(destination: BufferSource): void {
-    let dest: Uint8Array;
-    if (destination instanceof ArrayBuffer) {
-      dest = new Uint8Array(destination);
-    } else {
-      dest = new Uint8Array(
-        (destination as ArrayBufferView).buffer,
-        (destination as ArrayBufferView).byteOffset,
-        (destination as ArrayBufferView).byteLength
-      );
-    }
-
+    const dest = view(destination);
     if (dest.byteLength < this._data.byteLength) {
       throw new TypeError('Destination buffer is too small');
     }

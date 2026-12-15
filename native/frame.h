@@ -6,6 +6,7 @@
 extern "C" {
 #include <libavutil/frame.h>
 #include <libavutil/pixfmt.h>
+#include <libavutil/pixdesc.h>
 #include <libavutil/imgutils.h>
 #include <libswscale/swscale.h>
 #include <libavutil/opt.h>
@@ -21,8 +22,8 @@ extern "C" {
 class VideoFrameNative : public Napi::ObjectWrap<VideoFrameNative> {
 public:
     static Napi::Object Init(Napi::Env env, Napi::Object exports);
+    static bool Take(napi_env env, AVFrame* frame, napi_value* out);
     static Napi::Object NewInstance(Napi::Env env, AVFrame* frame);
-    static Napi::FunctionReference constructor;
 
     VideoFrameNative(const Napi::CallbackInfo& info);
     ~VideoFrameNative();
@@ -31,7 +32,6 @@ public:
     void SetFrame(AVFrame* frame) { frame_ = frame; }
 
 private:
-
     Napi::Value AllocationSize(const Napi::CallbackInfo& info);
     Napi::Value CopyTo(const Napi::CallbackInfo& info);
     Napi::Value Clone(const Napi::CallbackInfo& info);
@@ -40,6 +40,7 @@ private:
 
     Napi::Value GetWidth(const Napi::CallbackInfo& info);
     Napi::Value GetHeight(const Napi::CallbackInfo& info);
+    Napi::Value GetFullRange(const Napi::CallbackInfo& info);
     Napi::Value GetFormat(const Napi::CallbackInfo& info);
 
     AVFrame* frame_;

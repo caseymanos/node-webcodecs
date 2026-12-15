@@ -12,13 +12,11 @@ const root = path.join(__dirname, '..');
 const force = process.env.NODE_WEBCODECS_FORCE;
 
 function tryDynamic() {
-  require(require('node-gyp-build').path(root));
-  return true;
+  return require(require('node-gyp-build').path(root)).bindingApi === 2;
 }
 
 function tryStatic() {
-  require(`@node-webcodecs/static-${process.platform}-${process.arch}`);
-  return true;
+  return require(`@node-webcodecs/static-${process.platform}-${process.arch}`).bindingApi === 2;
 }
 
 function ok(fn) {

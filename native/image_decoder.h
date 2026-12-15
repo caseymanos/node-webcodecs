@@ -2,7 +2,7 @@
 #define IMAGE_DECODER_H
 
 #include <napi.h>
-#include <vector>
+#include "packet.h"
 #include <string>
 
 extern "C" {
@@ -20,8 +20,6 @@ public:
     static Napi::Value IsTypeSupported(const Napi::CallbackInfo& info);
 
 private:
-    static Napi::FunctionReference constructor;
-
     // Instance methods
     Napi::Value Decode(const Napi::CallbackInfo& info);
     void Reset(const Napi::CallbackInfo& info);
@@ -32,7 +30,7 @@ private:
     Napi::Value GetType(const Napi::CallbackInfo& info);
 
     std::string type_;
-    std::vector<uint8_t> data_;
+    Packet data_;
     bool complete_;
     bool closed_;
     AVCodecContext* codecCtx_;

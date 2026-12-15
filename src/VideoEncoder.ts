@@ -3,6 +3,8 @@
  * Implements the W3C WebCodecs VideoEncoder interface
  */
 
+import { probe } from './probe';
+import { owned } from './buffers';
 import { VideoFrame } from './VideoFrame';
 import { EncodedVideoChunk, EncodedVideoChunkType } from './EncodedVideoChunk';
 import { isVideoCodecSupported, getFFmpegVideoCodec, parseAvcCodecString } from './codec-registry';
@@ -293,7 +295,26 @@ export class VideoEncoder {
   private _sentDecoderConfig: boolean = false;
   private _listeners: Map<string, Set<() => void>> = new Map();
   private _useAsync: boolean = true;
-  private _nativeCreated: boolean = false;
+  private _flushes: Array<{resolve: () => void; reject: (err: Error) => void}> = [];
+
+  private _complete(flush: boolean): void {
+    if (flush) {
+      this._flushes.shift()?.resolve();
+    } else {
+      this._encodeQueueSize--;
+      this._dispatchEvent('dequeue');
+    }
+  }
+
+  private _dispose(): void {
+    this._native?.close();
+    this._native = undefined;
+    this._encodeQueueSize = 0;
+    for (const f of this._flushes.splice(0)) {
+      f.reject(new DOMException('Codec closed or reset', 'AbortError'));
+    }
+  }
+
   private _ondequeue: ((event: Event) => void) | null = null;
 
   /**
@@ -350,17 +371,13 @@ export class VideoEncoder {
     if (native?.CapabilityProbe?.probeVideoEncoder) {
       try {
         const ffmpegCodec = getFFmpegVideoCodec(config.codec);
-        const result = native.CapabilityProbe.probeVideoEncoder({
+        const supported = probe('encode', {
           codec: ffmpegCodec,
           width: config.width,
           height: config.height,
           hardwareAcceleration: config.hardwareAcceleration || 'no-preference',
-        });
-
-        return {
-          supported: result.supported,
-          config,
-        };
+        }, native.CapabilityProbe.probeVideoEncoder);
+        return { supported, config };
       } catch {
         // Fall back to basic check on error
       }
@@ -617,21 +634,12 @@ export class VideoEncoder {
     // Default to async unless explicitly disabled
     this._useAsync = config.useWorkerThread !== false && !!native.VideoEncoderAsync;
 
-    // Create native encoder if not already created, or if switching mode
-    if (!this._nativeCreated) {
-      if (this._useAsync) {
-        this._native = new native.VideoEncoderAsync(
-          this._onChunk.bind(this),
-          this._onError.bind(this)
-        );
-      } else {
-        this._native = new native.VideoEncoderNative(
-          this._onChunk.bind(this),
-          this._onError.bind(this)
-        );
-      }
-      this._nativeCreated = true;
-    }
+    if (this._native) this._dispose();
+    this._native = this._useAsync
+      ? new native.VideoEncoderAsync(
+          this._onChunk.bind(this), this._onError.bind(this), this._complete.bind(this)
+        )
+      : new native.VideoEncoderNative(this._onChunk.bind(this), this._onError.bind(this));
 
     const ffmpegCodec = getFFmpegVideoCodec(config.codec);
     const codecParams: any = {
@@ -659,7 +667,14 @@ export class VideoEncoder {
     if (config.alpha) codecParams.alpha = config.alpha;
     if (config.scalabilityMode) codecParams.scalabilityMode = config.scalabilityMode;
 
-    this._native.configure(codecParams);
+    try {
+      this._native.configure(codecParams);
+    } catch (error) {
+      this._dispose();
+      this._state = 'unconfigured';
+      this._config = null;
+      throw error;
+    }
     this._config = config;
     this._state = 'configured';
     this._sentDecoderConfig = false;
@@ -716,17 +731,19 @@ export class VideoEncoder {
 
     const keyFrame = options?.keyFrame ?? false;
 
-    this._encodeQueueSize++;
-    this._pendingCallbacks++;
     this._native.encode(nativeFrame, frame.timestamp, keyFrame);
 
-    // Per WebCodecs spec, dequeue fires when input is consumed from queue
-    // Use setImmediate to ensure encodeQueueSize > 0 when encode() returns
-    setImmediate(() => {
-      this._pendingCallbacks--;
-      this._encodeQueueSize = Math.max(0, this._encodeQueueSize - 1);
-      this._dispatchEvent('dequeue');
-    });
+    this._encodeQueueSize++;
+    // Native async completion reflects actual worker progress, even if the
+    // codec buffered the input and produced no output for this particular job.
+    if (!this._useAsync) {
+      const codec = this._native;
+      this._pendingCallbacks++;
+      setImmediate(() => {
+        this._pendingCallbacks--;
+        if (codec === this._native) this._complete(false);
+      });
+    }
   }
 
   /**
@@ -760,6 +777,12 @@ export class VideoEncoder {
       throw new DOMException('Encoder is not configured', 'InvalidStateError');
     }
 
+    if (this._useAsync) {
+      return new Promise<void>((resolve, reject) => {
+        this._flushes.push({ resolve, reject });
+        this._native.flush();
+      });
+    }
     return new Promise((resolve, reject) => {
       this._native.flush(async (err: Error | null) => {
         if (err) {
@@ -799,10 +822,7 @@ export class VideoEncoder {
       throw new DOMException('Encoder is closed', 'InvalidStateError');
     }
 
-    if (this._native) {
-      this._native.reset();
-    }
-    this._encodeQueueSize = 0;
+    this._dispose();
     this._state = 'unconfigured';
     this._sentDecoderConfig = false;
     this._config = null;
@@ -831,26 +851,20 @@ export class VideoEncoder {
   close(): void {
     if (this._state === 'closed') return;
 
-    if (this._native) {
-      this._native.close();
-    }
+    this._dispose();
     this._state = 'closed';
-    this._encodeQueueSize = 0;
     this._config = null;
   }
 
   private _onChunk(data: Uint8Array, isKeyframe: boolean, timestamp: number, duration: number, extradata?: Uint8Array): void {
-    // Copy data immediately since native buffer may be recycled
-    const dataCopy = new Uint8Array(data);
-    const extradataCopy = extradata ? new Uint8Array(extradata) : undefined;
-
     // Output chunks are delivered asynchronously
     // Queue size management and dequeue events are handled in encode()
     const chunk = new EncodedVideoChunk({
       type: isKeyframe ? 'key' : 'delta',
       timestamp,
       duration: duration > 0 ? duration : undefined,
-      data: dataCopy,
+      data,
+      ...{ [owned]: true },
     });
 
     let metadata: VideoEncoderOutputMetadata | undefined;
@@ -870,7 +884,7 @@ export class VideoEncoder {
           codec: this._config.codec,
           codedWidth: this._config.width,
           codedHeight: this._config.height,
-          description: extradataCopy ? extradataCopy.buffer as ArrayBuffer : undefined,
+          description: extradata ? new Uint8Array(extradata).buffer as ArrayBuffer : undefined,
           colorSpace,
         },
       };

@@ -12,13 +12,10 @@
 // Forward declaration
 void InitUtil(Napi::Env env, Napi::Object exports);
 
-std::atomic<bool> nwc_env_teardown{false};
-
 Napi::Object Init(Napi::Env env, Napi::Object exports) {
-    // One hook with static-lifetime state; per-instance hooks dangled after
-    // GC and corrupted node's cleanup queue at exit
-    env.AddCleanupHook([](std::atomic<bool>* flag) { flag->store(true); },
-                       &nwc_env_teardown);
+    auto* state = new EnvState();
+    env.SetInstanceData(state);
+    exports.Set("bindingApi", Napi::Number::New(env, 2));
 
     // Initialize frame classes
     VideoFrameNative::Init(env, exports);

@@ -3,24 +3,18 @@
  * Implements the W3C WebCodecs AudioData interface
  */
 
+import { snapshot, view, readBytes } from './buffers';
 import { BufferSource, DOMException } from './types';
 
 export type AudioSampleFormat =
-  | 'u8'
-  | 's16'
-  | 's32'
-  | 'f32'
-  | 'u8-planar'
-  | 's16-planar'
-  | 's32-planar'
-  | 'f32-planar';
+  'u8' | 's16' | 's32' | 'f32' | 'u8-planar' | 's16-planar' | 's32-planar' | 'f32-planar';
 
 export interface AudioDataInit {
   format: AudioSampleFormat;
   sampleRate: number;
   numberOfFrames: number;
   numberOfChannels: number;
-  timestamp: number;  // microseconds
+  timestamp: number; // microseconds
   data: BufferSource;
 }
 
@@ -30,9 +24,6 @@ export interface AudioDataCopyToOptions {
   frameCount?: number;
   format?: AudioSampleFormat;
 }
-
-// Load native addon
-import { native } from './native';
 
 /**
  * Get bytes per sample for a given format
@@ -63,15 +54,14 @@ function isPlanar(format: AudioSampleFormat): boolean {
 }
 
 export class AudioData {
-  private _native: any;
   private _closed: boolean = false;
-  private _buffer: Uint8Array | null = null;
+  private _buffer: Buffer | null = null;
 
   private _format: AudioSampleFormat | null;
   private _sampleRate: number;
   private _numberOfFrames: number;
   private _numberOfChannels: number;
-  private _duration: number;  // microseconds
+  private _duration: number; // microseconds
   private _timestamp: number;
 
   // Per WebCodecs spec, after close() these should return null/0
@@ -114,36 +104,16 @@ export class AudioData {
       throw new TypeError('data is required');
     }
 
-    // Convert BufferSource to Uint8Array
-    let buffer: Uint8Array;
-    if (init.data instanceof ArrayBuffer) {
-      buffer = new Uint8Array(init.data);
-    } else {
-      buffer = new Uint8Array(
-        (init.data as ArrayBufferView).buffer,
-        (init.data as ArrayBufferView).byteOffset,
-        (init.data as ArrayBufferView).byteLength
-      );
+    const bytes = init.numberOfFrames * init.numberOfChannels * getBytesPerSample(init.format);
+    if (
+      !Number.isInteger(init.numberOfFrames) ||
+      !Number.isInteger(init.numberOfChannels) ||
+      !Number.isSafeInteger(bytes) ||
+      bytes > init.data.byteLength
+    ) {
+      throw new TypeError('Invalid audio dimensions or insufficient data');
     }
-
-    // Store buffer copy
-    this._buffer = new Uint8Array(buffer);
-
-    // Try to create native audio data if available
-    if (native) {
-      try {
-        this._native = native.createAudioData(
-          Buffer.from(buffer),
-          init.format,
-          init.sampleRate,
-          init.numberOfFrames,
-          init.numberOfChannels,
-          init.timestamp
-        );
-      } catch {
-        this._native = null;
-      }
-    }
+    this._buffer = snapshot(init);
 
     this._format = init.format;
     this._sampleRate = init.sampleRate;
@@ -161,7 +131,16 @@ export class AudioData {
     this._assertNotClosed();
 
     const frameOffset = options.frameOffset ?? 0;
-    const frameCount = options.frameCount ?? (this.numberOfFrames - frameOffset);
+    const frameCount = options.frameCount ?? this.numberOfFrames - frameOffset;
+    if (
+      !Number.isInteger(frameOffset) ||
+      frameOffset < 0 ||
+      !Number.isInteger(frameCount) ||
+      frameCount < 0 ||
+      frameCount > this.numberOfFrames - frameOffset
+    ) {
+      throw new RangeError('Invalid audio frame range');
+    }
     const format = options.format ?? this.format;
 
     if (!format) {
@@ -197,7 +176,9 @@ export class AudioData {
     // Validate plane index
     if (isPlanar(format)) {
       if (options.planeIndex >= this.numberOfChannels) {
-        throw new RangeError(`planeIndex ${options.planeIndex} out of range for ${this.numberOfChannels} channels`);
+        throw new RangeError(
+          `planeIndex ${options.planeIndex} out of range for ${this.numberOfChannels} channels`,
+        );
       }
     } else {
       if (options.planeIndex !== 0) {
@@ -205,36 +186,59 @@ export class AudioData {
       }
     }
 
-    let dest: Uint8Array;
-    if (destination instanceof ArrayBuffer) {
-      dest = new Uint8Array(destination);
-    } else {
-      dest = new Uint8Array(
-        (destination as ArrayBufferView).buffer,
-        (destination as ArrayBufferView).byteOffset,
-        (destination as ArrayBufferView).byteLength
-      );
+    const size = this.allocationSize(options);
+    const dest = view(destination);
+    if (dest.length < size) throw new RangeError('Destination buffer is too small');
+    const src = this._buffer!;
+    const input = this._format!;
+    const offset = options.frameOffset ?? 0;
+    const channels = this.numberOfChannels;
+    const frames = this.numberOfFrames;
+    const plane = options.planeIndex;
+    if (!Number.isInteger(plane)) throw new RangeError('Invalid plane index');
+    if (input === format) {
+      const start =
+        (isPlanar(input) ? plane * frames + offset : offset * channels) * getBytesPerSample(input);
+      src.copy(dest, 0, start, start + size);
+      return;
     }
 
-    if (this._native) {
-      this._native.copyTo(Buffer.from(dest.buffer, dest.byteOffset, dest.byteLength), options);
-    } else if (this._buffer) {
-      // Simple copy - assumes same format
-      const frameOffset = options.frameOffset ?? 0;
-      const frameCount = options.frameCount ?? (this.numberOfFrames - frameOffset);
-      const bytesPerSample = getBytesPerSample(format);
-
-      if (isPlanar(format)) {
-        const planeSize = this.numberOfFrames * bytesPerSample;
-        const srcOffset = options.planeIndex * planeSize + frameOffset * bytesPerSample;
-        const copySize = frameCount * bytesPerSample;
-        dest.set(this._buffer.subarray(srcOffset, srcOffset + copySize));
-      } else {
-        const srcOffset = frameOffset * this.numberOfChannels * bytesPerSample;
-        const copySize = frameCount * this.numberOfChannels * bytesPerSample;
-        dest.set(this._buffer.subarray(srcOffset, srcOffset + copySize));
+    // Conversion between packed and planar layouts, including offset views.
+    const planarIn = isPlanar(input),
+      planarOut = isPlanar(format);
+    const step = getBytesPerSample(input);
+    const outStep = getBytesPerSample(format);
+    const count = options.frameCount ?? frames - offset;
+    const from = input.split('-')[0],
+      to = format.split('-')[0];
+    for (let i = 0; i < count; i++) {
+      for (let ch = 0; ch < (planarOut ? 1 : channels); ch++) {
+        const channel = planarOut ? plane : ch;
+        const pos =
+          step * (planarIn ? channel * frames + offset + i : (offset + i) * channels + channel);
+        const dst = outStep * (planarOut ? i : i * channels + ch);
+        const value =
+          from === 'f32'
+            ? src.readFloatLE(pos)
+            : from === 's16'
+              ? src.readInt16LE(pos) / 32768
+              : from === 's32'
+                ? src.readInt32LE(pos) / 2147483648
+                : (src[pos] - 128) / 128;
+        if (to === 'f32') dest.writeFloatLE(value, dst);
+        else {
+          const scale = 2 ** (8 * outStep - 1);
+          const sample = Math.max(-scale, Math.min(scale - 1, Math.round(value * scale)));
+          if (outStep === 1) dest[dst] = sample + 128;
+          else dest.writeIntLE(sample, dst, outStep);
+        }
       }
     }
+  }
+
+  [readBytes](): Buffer {
+    this._assertNotClosed();
+    return this._buffer!;
   }
 
   /**
@@ -243,18 +247,8 @@ export class AudioData {
   clone(): AudioData {
     this._assertNotClosed();
 
-    if (!this._buffer || !this.format) {
-      throw new DOMException('Cannot clone AudioData without data', 'InvalidStateError');
-    }
-
-    return new AudioData({
-      format: this.format,
-      sampleRate: this.sampleRate,
-      numberOfFrames: this.numberOfFrames,
-      numberOfChannels: this.numberOfChannels,
-      timestamp: this.timestamp,
-      data: new Uint8Array(this._buffer),
-    });
+    // Backing PCM is immutable and close() only drops this wrapper's reference.
+    return Object.assign(Object.create(AudioData.prototype), this);
   }
 
   /**
@@ -262,10 +256,6 @@ export class AudioData {
    */
   close(): void {
     if (!this._closed) {
-      if (this._native) {
-        this._native.close();
-        this._native = null;
-      }
       this._buffer = null;
       this._closed = true;
     }

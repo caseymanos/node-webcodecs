@@ -1,10 +1,12 @@
 #pragma once
-#include <atomic>
+#include "scaler.h"
+#include <memory>
 
-// Set once at env teardown (registered in binding.cpp Init). Object
-// destructors consult it to skip releasing thread-safe functions the runtime
-// has already finalized. Process-wide: with worker_threads a torn-down env
-// can make another env's destructors skip a release (a leak, never a crash),
-// which beats the alternative — per-instance cleanup hooks dangled after GC
-// and corrupted node's cleanup queue (crash at exit).
-extern std::atomic<bool> nwc_env_teardown;
+// The JS thread owns these. Each worker_threads isolate needs its own
+// constructors and scratch buffers.
+struct EnvState {
+    Napi::FunctionReference frameConstructor, audioConstructor;
+    Scaler resize, convert;
+    AVFrame* scratch = nullptr;
+    ~EnvState() { av_frame_free(&scratch); }
+};

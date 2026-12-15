@@ -131,7 +131,7 @@ export class ImageDecoder {
         offset += chunk.length;
       }
 
-      this._initNative(Buffer.from(fullData));
+      this._initNative(Buffer.from(fullData.buffer));
     } catch (error) {
       this._completedReject(error instanceof Error ? error : new Error(String(error)));
     }
@@ -196,7 +196,7 @@ export class ImageDecoder {
 
       // The native decode returns an object with image (native VideoFrameNative) and complete
       // We need to wrap the native frame in a VideoFrame
-      const videoFrame = new VideoFrame(result.image);
+      const videoFrame = VideoFrame._adopt(result.image, 0);
 
       return {
         image: videoFrame,
