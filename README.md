@@ -329,6 +329,71 @@ for await (const sample of sink.samples()) {
 
 The native transformer scales square-pixel samples, supports integer crop rectangles and center-crops with `fit: 'cover'`. For example, `await sample.transform({ width: 224, height: 224, fit: 'cover' })` creates a square input for a vision model. Close the returned sample when finished. Rotation, flipping and letterboxing require another transformer or canvas.
 
+## Screen memory and replay
+
+Install `mediabunny` for file input and `sharp` for screen encoding. Both are optional peers. The example was tested with Mediabunny 1.66.7 and Sharp 0.34.5. Use a redacted recording and a new output directory. It writes images and a manifest with action IDs, timestamps and SHA-256 hashes.
+
+```sh
+node examples/agent-memory.mjs recording.mp4 run-01 draft=1.2 preview=3.7
+```
+
+For file replay, `exactSink` selects the last packet at or before the requested time in **seconds**. It returns null before the first packet and holds the last frame past the end. It checks the decoded timestamp, retries with additional keyframe context on a miss and fails closed on a read or decode error. Recreate the sink after failure. Await one seek at a time. Use opaque H.264 or VP9 with one frame per packet and unique presentation timestamps at microsecond precision. This replays the recorded media. It cannot reproduce browser state or model outputs.
+
+```js
+import { exactSink } from 'node-webcodecs/mediabunny';
+import { ScreenMemory } from 'node-webcodecs/agents';
+
+const replay = await exactSink(track);
+const memory = new ScreenMemory({ maxBytes: 64 * 1024 * 1024 });
+try {
+  const sample = await replay.getSample(1.2);
+  if (sample) {
+    try {
+      const frame = sample.toVideoFrame();
+      try { await memory.record(frame, 'draft'); }
+      finally { frame.close(); }
+    } finally { sample.close(); }
+  }
+  const image = memory.byAction('draft'); // PNG Buffer in image?.data
+} finally {
+  replay.close();
+}
+```
+
+For live input, call `await memory.record(frame)` in timestamp order on sampled ambient frames. It compares 160 × 90 thumbnails to the last retained image and stores JPEGs up to 640 pixels wide. The default change threshold is 0.5% of pixels with a summed RGB delta above 72. A 500,000 µs heartbeat keeps occasional static frames when input is available. Pass a unique action ID to bypass filtering and save the full coded image as PNG. Supply these markers from the application, independently of inference sampling. No screen monitoring or action detection runs automatically.
+
+`memory.at(timestampUs)` returns the last retained observation at or before that time. The oldest entries, including actions, expire at 2,048 images or 64 MiB of compressed payload by default. Save returned snapshots separately for durable storage. The example writes all retained images as it goes, so limit disk use separately. Snapshot buffers are shared. Use `clear()` between sessions.
+
+## Realtime audio and video
+
+Use one queue and audio window per stream with a common timestamp origin in **microseconds**. Realtime H.264 encoders without B-frames can use `optimizeForLatency: true`. The default decoder allows an extra reorder slot for streams that omit their reorder depth, which can add one frame of delay.
+
+```js
+import { LatestFrameQueue, AudioWindow } from 'node-webcodecs/agents';
+
+const audio = new AudioWindow();
+const queue = new LatestFrameQueue(async frame => {
+  const pcm = audio.read(frame.timestamp - 250_000, frame.timestamp);
+  await infer(frame, pcm); // application callback
+}, { fps: 4 });
+
+// Pass these as your decoders' output callbacks.
+function onAudio(chunk) {
+  try { audio.push(chunk); } finally { chunk.close(); }
+}
+function onVideo(frame) {
+  try { queue.submit(frame); } finally { frame.close(); }
+}
+
+// After both decoders have flushed
+await queue.close();
+console.log(queue.stats);
+```
+
+The queue samples by media time. `fps: Infinity` accepts every frame. It owns one active clone and at most one waiting clone, replacing stale pending work. It releases clones after the consumer finishes. An inference failure discards waiting work and surfaces on `flush()`, `close()` or the next submission. Use `close({ discardPending: true })` to finish only active work. Bound upstream decoding separately.
+
+`AudioWindow` stores up to 4 MiB of interleaved float PCM. Reads return copies of available samples in the half-open interval, preserving gaps and source timestamps. Audio that arrives late may be absent. It does not resample, correct clock drift or apply codec delay compensation.
+
 ## Performance
 
 Video frames use reference-counted native storage. Clones share the underlying pixels, while construction from a caller buffer snapshots the data. Conversion and resizing reuse separate scaler contexts per Node environment. Single-frame processing is synchronous even when encoding and decoding run on worker threads.

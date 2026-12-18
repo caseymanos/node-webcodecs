@@ -5,6 +5,9 @@
  */
 import './dist/register.js';
 import * as mediabunny from 'mediabunny';
+import { bindExactSink } from './dist/exact.js';
 import { registerTransform } from './dist/transform.js';
 
 registerTransform(mediabunny);
+
+export const exactSink = bindExactSink(mediabunny);

@@ -11,7 +11,10 @@
  * Requires `mediabunny` to be installed alongside this package.
  */
 import './register';
+import { bindExactSink } from './exact';
 import { registerTransform } from './transform';
 
 // Mediabunny is an optional peer.
 registerTransform(require('mediabunny'));
+
+export const exactSink = bindExactSink(require('mediabunny'));

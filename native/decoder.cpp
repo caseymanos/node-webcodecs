@@ -119,6 +119,13 @@ void VideoDecoderNative::Configure(const Napi::CallbackInfo& info) {
         codecCtx_->flags |= AV_CODEC_FLAG_LOW_DELAY;
     }
 
+    // Some AVC streams omit their reorder depth. Emitting the first P-frame
+    // immediately can cause FFmpeg to discard the B-frame that follows it in
+    // decode order. Keep one slot until the stream establishes its own depth.
+    if (codec_->id == AV_CODEC_ID_H264 && !(codecCtx_->flags & AV_CODEC_FLAG_LOW_DELAY)) {
+        codecCtx_->has_b_frames = 1;
+    }
+
     // Open codec
     int ret = avcodec_open2(codecCtx_, codec_, nullptr);
     if (ret < 0) {
