@@ -1,97 +1,17 @@
 import type { AudioData } from './AudioData';
 import type { VideoFrame } from './VideoFrame';
 
-function checkTime(timestamp: number, previous: number) {
-  if (!Number.isSafeInteger(timestamp) || timestamp < previous) {
-    throw new RangeError('Expected nondecreasing integer timestamps in microseconds');
-  }
-}
+import { checkTime, LatestQueue } from './agent/latest';
 
-/** One inference in progress, one replaceable waiting frame. */
-export class LatestFrameQueue {
-  private pending?: VideoFrame;
-  private active?: Promise<void>;
-  private last = -Infinity;
-  private next = -Infinity;
-  private readonly interval: number;
-  private closed = false;
-  private failure?: Error;
-  private counts = { submitted: 0, sampledOut: 0, replaced: 0, processed: 0, discarded: 0, failed: 0 };
-
-  constructor(
-    private readonly consume: (frame: VideoFrame) => void | Promise<void>,
-    { fps = 4 }: { fps?: number } = {},
-  ) {
-    if (!(fps > 0)) throw new RangeError('fps must be positive');
-    this.interval = 1e6 / fps;
+/** One inference in progress, one replaceable waiting frame. Submitted frames are borrowed. */
+export class LatestFrameQueue extends LatestQueue<VideoFrame> {
+  constructor(consume: (frame: VideoFrame) => void | Promise<void>, options: { fps?: number } = {}) {
+    super(consume, frame => frame.clone(), frame => frame.close(), options);
   }
 
-  get stats() {
-    return { ...this.counts, active: !!this.active, pending: !!this.pending };
-  }
-
-  /** Copies the handle immediately. The caller still owns the input frame. */
   submit(frame: VideoFrame): boolean {
-    if (this.failure) throw this.failure;
-    if (this.closed) throw new Error('Queue closed');
     if (!frame.codedWidth) throw new Error('Frame closed');
-    const t = frame.timestamp;
-    checkTime(t, this.last);
-    this.last = t;
-    this.counts.submitted++;
-    if (t < Math.round(this.next)) {
-      this.counts.sampledOut++;
-      return false;
-    }
-    const copy = frame.clone();
-    this.next = t + this.interval;
-    if (this.pending) {
-      this.pending.close();
-      this.counts.replaced++;
-    }
-    this.pending = copy;
-    if (!this.active) this.start();
-    return true;
-  }
-
-  private start() {
-    const frame = this.pending!;
-    this.pending = undefined;
-    // Install the promise before invoking user code, including reentrant submit().
-    this.active = Promise.resolve().then(async () => {
-      try {
-        await this.consume(frame);
-        this.counts.processed++;
-      } catch (error) {
-        this.failure = error instanceof Error ? error : new Error(String(error));
-        this.counts.failed++;
-        this.discard();
-      } finally {
-        frame.close();
-        this.active = undefined;
-        if (this.pending) this.start();
-      }
-    });
-  }
-
-  private discard() {
-    if (this.pending) {
-      this.pending.close();
-      this.pending = undefined;
-      this.counts.discarded++;
-    }
-  }
-
-  async flush(): Promise<void> {
-    while (this.active) await this.active;
-    if (this.failure) throw this.failure;
-  }
-
-  /** Stop accepting input. Finish active work and optionally discard the waiting frame. */
-  close({ discardPending = false } = {}): Promise<void> {
-    this.closed = true;
-    if (discardPending) this.discard();
-    return this.flush();
+    return super.submit(frame);
   }
 }
 

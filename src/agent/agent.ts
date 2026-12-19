@@ -1,7 +1,11 @@
 import { AudioData } from '../AudioData';
 import { VideoFrame } from '../VideoFrame';
-import { AudioSlice, AudioWindow, LatestFrameQueue } from '../agent-media';
-import { Box, capture, isObservation, masks, Observation, project, ScreenInput, validBox } from './frame';
+import { AudioSlice, AudioWindow } from '../agent-media';
+import {
+  Box, capture, FrameInput, isObservation, masks, Observation, project, retain, ScreenInput,
+  timed, TimedCapture, validBox,
+} from './frame';
+import { checkTime, LatestQueue } from './latest';
 import { generate, Regression } from './regression';
 import { Action, ActionInput, Replay, StorageOptions, TraceStore } from './trace';
 import { ClickCheck, ClickRequest, verify } from './verify';
@@ -34,10 +38,16 @@ export interface StreamResult {
   readonly audioChunks: number;
 }
 
-type Media = VideoFrame | AudioData;
+/** One complete screen image, video frame, or timestamped chunk of decoded PCM. */
+export type StreamItem = FrameInput | AudioData;
+
+function release(item: StreamItem) {
+  if (item instanceof VideoFrame || item instanceof AudioData) item.close();
+  else if (item && typeof item === 'object' && 'image' in item && item.image instanceof VideoFrame) item.image.close();
+}
 
 async function consume(
-  stream: AsyncIterable<Media>, redact: readonly Box[], maxWidth: number,
+  stream: AsyncIterable<StreamItem>, redact: readonly Box[], maxWidth: number,
   { mode = 'latest', fps = 4, signal, audioWindowUs = 250000, onAudio, onFrame }: StreamOptions,
 ): Promise<StreamResult> {
   if (mode !== 'all' && mode !== 'latest') throw new TypeError('Invalid stream mode');
@@ -55,12 +65,12 @@ async function consume(
     interrupt?.(failure.reason);
   };
   const abort = () => stop(signal!.reason);
-  const process = async (frame: VideoFrame) => {
+  const process = async (frame: TimedCapture) => {
     try {
       signal?.throwIfAborted();
       const t = frame.timestamp;
       const preceding = audio.read(t - audioWindowUs, t);
-      const observation = await capture(frame, redact, maxWidth);
+      const observation = await capture(frame, redact, maxWidth, mode === 'latest');
       signal?.throwIfAborted();
       await onFrame?.(observation, preceding);
       last = observation;
@@ -69,19 +79,18 @@ async function consume(
       throw error;
     }
   };
-  const queue = mode === 'latest' ? new LatestFrameQueue(process, { fps }) : undefined;
+  const queue = mode === 'latest'
+    ? new LatestQueue<TimedCapture>(process, retain, release, { fps }) : undefined;
   const iterator = stream[Symbol.asyncIterator]();
   let finished = false, abandoned = false;
   function read() {
-    return new Promise<IteratorResult<Media>>((resolve, reject) => {
+    return new Promise<IteratorResult<StreamItem>>((resolve, reject) => {
       if (failure) return reject(failure.reason);
       interrupt = error => { abandoned = true; reject(error); };
       Promise.resolve(iterator.next()).then(item => {
         interrupt = undefined;
         if (!abandoned) resolve(item);
-        else if (!item.done && (item.value instanceof VideoFrame || item.value instanceof AudioData)) {
-          item.value.close();
-        }
+        else if (!item.done) release(item.value);
       }, reject);
     });
   }
@@ -91,25 +100,24 @@ async function consume(
       const item = await read();
       if (item.done) { finished = true; break; }
       const media = item.value;
-      if (!(media instanceof VideoFrame || media instanceof AudioData)) {
-        throw new TypeError('Stream must yield VideoFrame or AudioData');
-      }
       try {
         if (failure) throw failure.reason;
         if (media instanceof AudioData) {
           const chunk = audio.push(media, !!onAudio);
           audioChunks++;
           if (onAudio) await onAudio(chunk!);
-        } else if (queue) {
-          queue.submit(media);
         } else {
-          if (media.timestamp < previous) throw new RangeError('Expected nondecreasing video timestamps');
-          previous = media.timestamp;
-          await process(media);
-          total++;
+          const frame = timed(media);
+          if (queue) queue.submit(frame);
+          else {
+            checkTime(frame.timestamp, previous);
+            previous = frame.timestamp;
+            await process(frame);
+            total++;
+          }
         }
       } finally {
-        media.close();
+        release(media);
       }
     }
     await queue?.close();
@@ -147,10 +155,10 @@ export class Agent {
     }
   }
 
-  /** Single inputs are borrowed. Each item yielded by a stream transfers ownership. */
+  /** Single inputs are borrowed. Streams transfer ownership of VideoFrame and AudioData handles. */
   observe(source: ScreenInput): Promise<Observation>;
-  observe(source: AsyncIterable<Media>, options?: StreamOptions): Promise<StreamResult>;
-  observe(source: ScreenInput | AsyncIterable<Media>, options: StreamOptions = {}) {
+  observe(source: AsyncIterable<StreamItem>, options?: StreamOptions): Promise<StreamResult>;
+  observe(source: ScreenInput | AsyncIterable<StreamItem>, options: StreamOptions = {}) {
     if (source && typeof source === 'object' && Symbol.asyncIterator in source) {
       return consume(source, this.redact, this.maxWidth, options);
     }
@@ -158,7 +166,7 @@ export class Agent {
   }
 
   private checkMasks(observation?: Observation) {
-    if (!observation) return;
+    if (!observation || !this.redact.length) return;
     for (const mask of masks(this.redact.map(b => project(b, observation.sourceSize, observation)))) {
       if (!observation.redactions.some(b => b.x <= mask.x && b.y <= mask.y &&
           b.x + b.width >= mask.x + mask.width && b.y + b.height >= mask.y + mask.height)) {

@@ -536,3 +536,46 @@ test('a change from red to equally bright green is visible to the click guard', 
   assert.equal(result.targetDiff, 1);
   assert.equal(result.contextDiff, 200 / (88 * 38));
 });
+
+test('each complete JPEG or PNG from a live producer preserves its original byte identity', async () => {
+  const agent = createAgent();
+  const jpeg = await image(null, null, 'jpeg'), png = await image();
+  const bytes = Buffer.from(jpeg), record = { ...target, box: { ...box } };
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  async function* reuseBuffer() {
+    yield { image: png, timestamp: 1 };
+    yield { image: png, timestamp: 2 };
+    yield { image: bytes, timestamp: 3, target: record };
+    bytes.fill(0);
+    record.key = 'wrong';
+    record.box.width = 1;
+    release();
+  }
+  const seen = [];
+  const result = await agent.observe(reuseBuffer(), { fps: Infinity, onFrame: async frame => {
+    seen.push(frame.sha256);
+    await gate;
+  } });
+  assert.equal(result.replaced, 1);
+  assert.deepEqual(seen, [sha(png), sha(jpeg)]);
+  assert.deepEqual(result.last.image(), jpeg);
+  assert.deepEqual(result.last.target, target);
+  assert.equal(result.last.timestamp, 3);
+  const all = await agent.observe(stream(jpeg, png), { mode: 'all' });
+  assert.equal(all.processed, 2);
+  assert.equal(all.last.sha256, sha(png));
+});
+
+test('timestamped video capture envelopes transfer ownership and keep their application identity', async () => {
+  for (const mode of ['all', 'latest']) {
+    const f = video(1000);
+    const result = await createAgent().observe(stream({ image: f, timestamp: 2000, target }), { mode });
+    assert.equal(result.last.timestamp, 2000);
+    assert.deepEqual(result.last.target, target);
+    assert.equal(f.format, null);
+    const bad = video(2);
+    await assert.rejects(createAgent().observe(stream({ image: bad, timestamp: .5 }), { mode }), /microseconds/);
+    assert.equal(bad.format, null);
+  }
+});

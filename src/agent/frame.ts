@@ -34,7 +34,7 @@ export interface Capture {
   readonly redact?: readonly Box[];
 }
 
-type FrameInput = VideoFrame | Uint8Array | Capture;
+export type FrameInput = VideoFrame | Uint8Array | Capture;
 export type ScreenInput = FrameInput | (() => FrameInput | Promise<FrameInput>);
 
 export interface Size {
@@ -188,15 +188,36 @@ function observation(info: FrameInfo, data: FrameData): Observation {
   return result;
 }
 
-export async function capture(
-  source: ScreenInput, redact: readonly Box[] = [], maxWidth = Infinity,
-): Promise<Observation> {
-  const value = typeof source === 'function' ? await source() : source;
+export type TimedCapture = Capture & { readonly timestamp: number };
+
+/** Pin the arrival time before sampling or queueing, not when model processing starts. */
+export function timed(value: FrameInput): TimedCapture {
   const input: Capture = value instanceof VideoFrame || value instanceof Uint8Array
     ? { image: value } : value;
+  if (!(input?.image instanceof VideoFrame || input?.image instanceof Uint8Array)) {
+    throw new TypeError('Expected a VideoFrame or complete PNG or JPEG bytes');
+  }
   const { image } = input;
   const timestamp = input.timestamp ?? (image instanceof VideoFrame ? image.timestamp : timestampUs());
   if (!Number.isSafeInteger(timestamp)) throw new RangeError('Expected integer microseconds');
+  if (image instanceof VideoFrame && !image.codedWidth) throw new Error('Frame closed');
+  return { image, timestamp, sourceSize: input.sourceSize, target: input.target, redact: input.redact };
+}
+
+/** Copy pending byte buffers and metadata, since a producer may reuse them on its next yield. */
+export function retain(input: TimedCapture): TimedCapture {
+  return {
+    timestamp: input.timestamp, sourceSize: input.sourceSize && size(input.sourceSize),
+    target: input.target && normalizeTarget(input.target), redact: input.redact && masks(input.redact),
+    image: input.image instanceof VideoFrame ? input.image.clone() : Buffer.from(input.image),
+  };
+}
+
+export async function capture(
+  source: ScreenInput, redact: readonly Box[] = [], maxWidth = Infinity, owned = false,
+): Promise<Observation> {
+  const input = timed(typeof source === 'function' ? await source() : source);
+  const { image, timestamp } = input;
   let target = input.target === undefined ? undefined : normalizeTarget(input.target);
   const extra = masks(input.redact ?? []);
   const original = input.sourceSize && size(input.sourceSize);
@@ -208,7 +229,7 @@ export async function capture(
     frame = image.clone();
   } else {
     if (!(image instanceof Uint8Array)) throw new TypeError('Expected a VideoFrame, PNG or JPEG');
-    bytes = Buffer.from(image);
+    bytes = owned && Buffer.isBuffer(image) ? image : Buffer.from(image);
     if (bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255) mimeType = 'image/jpeg';
     else if (!bytes.subarray(0, 8).equals(PNG)) throw new TypeError('Expected PNG or JPEG bytes');
     frame = await decode(bytes, mimeType);
