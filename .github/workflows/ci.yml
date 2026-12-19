@@ -53,5 +53,6 @@ jobs:
       - name: Exercise the optional agent SDK in Chromium
         if: matrix.node == 22 && runner.os == 'Linux'
         run: |
+          npm run test:agents:types
           npx playwright install --with-deps --only-shell chromium
           npm run test:agents:browser

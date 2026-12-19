@@ -43,6 +43,16 @@ The package needs the native bindings. Use this built checkout or its local tarb
 
 ES modules and CommonJS use the same entry points. TypeScript consumers can use `moduleResolution: "NodeNext"` or `"Bundler"` with Node types. The Playwright subpath imports browser types separately.
 
+**TypeScript 5.9 with Mediabunny 1.66.7** can report duplicate `ImageBufferSource` declarations when the TypeScript DOM library and Mediabunny's older WebCodecs definitions load together. If your project has this combination, add the following override to the root `package.json` of the consuming npm project and run `npm install`. The SDK's own development override does not propagate to installed projects.
+
+```json
+{
+  "overrides": { "@types/dom-webcodecs": "0.1.19" }
+}
+```
+
+The [strict consumer check](../../test/integration/agent-usage.mts) loads the root package, SDK, Playwright and Mediabunny types together without skipping library checks. Run `npm run test:agents:types` in a built checkout.
+
 ### Attach to an existing planner
 
 This example expects a caller-supplied `page` and `plan`. The application already knows the candidate control. For a coordinate-only planner, capture the viewport with `playwrightScreen(page)` and supply the returned rectangle explicitly as `box`.
