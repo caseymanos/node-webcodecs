@@ -80,12 +80,16 @@ async function review(directory, destination, { tests = false } = {}) {
 
 module.exports = { review };
 if (require.main === module) {
-  const [source, destination, option, ...rest] = process.argv.slice(2);
-  if (source === '--help' || rest.length || (option && option !== '--tests')) {
+  const args = process.argv.slice(2);
+  const importMode = args[0] === '--from-log';
+  const [source, destination, option, ...rest] = importMode ? args.slice(1) : args;
+  if (!source || !destination || source === '--help' || rest.length || (option && option !== '--tests')) {
     console.log('Usage: webcodecs-replay <trace-directory> <new-review-directory> [--tests]');
+    console.log('       webcodecs-replay --from-log <actions.jsonl> <new-run-directory> [--tests]');
     if (source !== '--help') process.exitCode = 1;
   } else {
-    review(source, destination, { tests: option === '--tests' }).then(console.log)
+    const run = importMode ? require('./from-log.cjs').importLog : review;
+    run(source, destination, { tests: option === '--tests' }).then(console.log)
       .catch(error => { console.error(error.message); process.exitCode = 1; });
   }
 }

@@ -12,7 +12,33 @@ The five operations are available from `node-webcodecs/agents`. All are local an
 | `agent.replay(idOrAction)` | Loads the original images and metadata, checks their digests and provides `toHTML()` for offline review. |
 | `agent.generateRegressionTest(idOrAction, expectation?)` | Returns reviewable test source using an explicit expectation. The SDK never runs that source. |
 
-## Run the demo
+## Try existing screenshots first
+
+The [sample](sample/actions.jsonl) contains two decisions from a local draft editor. Both used the same planning image. One targeted a different record by the time of the proposed click. The other kept its original target and saved the wrong draft anyway.
+
+In a built checkout, run the following commands without a browser, model or account. For the initial build, see [Run the browser demo](#run-the-browser-demo).
+
+```sh
+npm run review:agents -- --from-log examples/agent-sdk/sample/actions.jsonl ./draft-run --tests
+node --test ./draft-run/review/001.test.cjs
+```
+
+Open `draft-run/review/index.html` for the timeline. Inspect `draft-run/summary.json` for counts of repeated planning images, verified model-input hashes, decisions and reported outcomes. Reopen `draft-run/trace` with `createAgent({ directory: './draft-run/trace' })`. Each import needs a new destination. With the package installed in a project, use `npx webcodecs-replay --from-log actions.jsonl ./new-run --tests`.
+
+Use one JSON object per line. This example assumes a 580 × 365 viewport and an existing `draft.png` alongside the log.
+
+```jsonl
+{"id":"plan","planned":{"file":"draft.png","timestamp":0}}
+{"id":"save","planned":{"file":"draft.png","timestamp":1000,"target":{"key":"draft-a"}},"current":{"file":"draft.png","timestamp":2000,"target":{"key":"draft-b"}},"box":{"x":410,"y":247,"width":117,"height":41},"outcome":"skipped","regression":{"kind":"guard","expected":"changed"}}
+```
+
+- Each action requires a unique `id` and a `planned` capture. Omit `current` if you have no pre-click evidence. Use `"current":"planned"` to mark a reused observation for review. Otherwise supply a strictly later capture. The importer recomputes the check offline. It cannot establish what policy ran at execution time.
+- Each capture requires a relative PNG or JPEG `file` inside the log directory and an integer `timestamp` in microseconds on a shared clock. You can add `sourceSize`, `target` and `redact` as with `observe`. Image bytes can be reused by separate captures. Supply opaque keys. The importer stores supplied keys verbatim.
+- Checks need a rectangle in planning-image pixels. Supply the action's `box` or `planned.target.box`. Optional check settings are `threshold`, `reviewContext` and `maxGapUs`. For a result, include an `after` capture or application-reported `outcome`, or both.
+- The other optional action fields are `label`, `metadata`, `modelInputSha256` and `regression`. Preserve the measured request checksum only when available. Masking changes image bytes. The importer rejects a checksum that no longer matches.
+- Use trusted local logs. The importer reads images and writes sensitive traces, HTML and, with `--tests`, source for explicit expectations. It never runs tests or repeats the recorded actions. An invalid entry aborts the import, reports its line number and removes the partial output.
+
+## Run the browser demo
 
 From this checkout, install the [native prerequisites](../../README.md#requirements) and build once.
 

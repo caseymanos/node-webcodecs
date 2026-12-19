@@ -334,7 +334,14 @@ The native transformer scales square-pixel samples, supports integer crop rectan
 
 Use `node-webcodecs/agents` to preserve the image an agent acted on, check a target before a click, inspect a failure offline and turn it into a regression test. The SDK never clicks or calls a model. The optional Playwright adapter works with an existing page.
 
-**[Read the five-operation guide](examples/agent-sdk/README.md)** for screenshot streams, continuous audio, redaction, recording imports and test generation. In a built checkout, try `npm run demo:agents` after `npx playwright install --only-shell chromium`.
+**[Read the five-operation guide](examples/agent-sdk/README.md)** for screenshot streams, continuous audio, redaction, recording imports and test generation. Try the offline [sample log](examples/agent-sdk/sample/actions.jsonl) from a built checkout. Only the native package is required.
+
+```sh
+npm run review:agents -- --from-log examples/agent-sdk/sample/actions.jsonl ./draft-run --tests
+node --test ./draft-run/review/001.test.cjs
+```
+
+Open `draft-run/review/index.html` to see the two actions. To reproduce the failure in a disposable browser, run `npm run demo:agents` after `npx playwright install --only-shell chromium`.
 
 ```js
 import { createAgent } from 'node-webcodecs/agents';

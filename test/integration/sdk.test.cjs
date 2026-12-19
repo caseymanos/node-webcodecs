@@ -638,3 +638,94 @@ test('video markers resolve to exact timestamps, and a repeated source frame req
   await writeFile(bad, JSON.stringify({ actions: [{ id: 'late', planned: 1 }] }));
   await assert.rejects(exec(process.execPath, [importer, movie, bad, join(directory, 'other')]), /timeline/);
 });
+
+test('a local JSONL log becomes an offline run with verified bytes, repeated inputs and runnable tests', async t => {
+  const directory = await temp(t);
+  const log = join(directory, 'captures.jsonl'), out = join(directory, 'run');
+  const png = await image(), jpeg = await image(box, [25, 32, 41, 255], 'jpeg');
+  await writeFile(join(directory, 'plan.png'), png);
+  await writeFile(join(directory, 'result.jpg'), jpeg);
+  const planned = { file: 'plan.png', timestamp: 10, target };
+  const current = { ...planned, timestamp: 20, target: { ...target, key: 'row-b' } };
+  const after = { file: 'result.jpg', timestamp: 30 };
+  const rows = [
+    { id: 'attempt', planned, current, outcome: 'skipped', modelInputSha256: sha(png),
+      regression: { kind: 'guard', expected: 'changed' } },
+    { id: 'repeat', planned: { ...planned, timestamp: 24 }, current: 'planned', metadata: { step: 2 } },
+    { id: 'effect', planned: { ...planned, timestamp: 25 }, after, outcome: 'failed' },
+  ];
+  await writeFile(log, rows.map(row => JSON.stringify(row)).join('\r\n\r\n'));
+  const cli = join(__dirname, '../../examples/agent-sdk/review.cjs');
+  const { stdout } = await promisify(execFile)(process.execPath, [cli, '--from-log', log, out, '--tests']);
+  assert.equal(stdout.trim(), join(out, 'review/index.html'));
+  const summary = JSON.parse(await readFile(join(out, 'summary.json'), 'utf8'));
+  assert.deepEqual(summary, {
+    actions: 3, repeatedPlanningImages: 2, verifiedModelInputs: 1, expectations: 1,
+    checks: { match: 0, changed: 1, review: 1, absent: 1 },
+    outcomes: { succeeded: 0, failed: 1, skipped: 1, unknown: 1 },
+  });
+  const archive = createAgent({ directory: join(out, 'trace') });
+  const actions = await archive.actions();
+  assert.deepEqual(actions.map(a => a.decision?.reason), ['identity', 'same-observation', undefined]);
+  assert.equal(actions[1].metadata.step, 2);
+  assert.deepEqual((await archive.replay('effect')).after.image(), jpeg);
+  assert.equal((await readdir(join(out, 'trace/frames'))).length, 2);
+  const source = await readFile(join(out, 'review/001.test.cjs'), 'utf8');
+  const { NODE_TEST_CONTEXT, ...env } = process.env;
+  assert.match((await promisify(execFile)(process.execPath, ['-e', source], { env })).stdout, /pass 1/);
+  await assert.rejects(promisify(execFile)(process.execPath, [cli, '--from-log', log, out]), /EEXIST/);
+  assert.equal((await archive.actions()).length, 3);
+});
+
+test('log imports reject ambiguous capture times, incorrect digests and malformed rows without partial exports', async t => {
+  const { importLog } = require('../../examples/agent-sdk/from-log.cjs');
+  const directory = await temp(t), file = join(directory, 'trace.jsonl'), out = join(directory, 'new');
+  const planned = { file: 'a.png', timestamp: 1, target };
+  await writeFile(join(directory, 'a.png'), await image());
+  const row = { id: 'a', planned };
+  for (const [data, pattern] of [
+    ['', /No actions/],
+    ['\ninvalid', /line 2: Invalid JSON/],
+    [{ ...row, planned: { file: 'a.png' } }, /integer timestamp/],
+    [{ ...row, planned: { ...planned, masks: [box] } }, /Unexpected field/],
+    [{ ...row, current: planned }, /later pre-click/],
+    [{ ...row, box }, /require a current/],
+    [{ ...row, modelInputSha256: '0'.repeat(64) }, /checksum/],
+    [[row, row].map(x => JSON.stringify(x)).join('\n'), /line 2: Duplicate/],
+  ]) {
+    await writeFile(file, typeof data === 'string' ? data : JSON.stringify(data));
+    await assert.rejects(importLog(file, out), pattern);
+    await assert.rejects(stat(out), { code: 'ENOENT' });
+  }
+  assert.ok((await stat(file)).isFile());
+});
+
+test('log imports constrain image paths to the log folder and honor per-capture masks and timers', async t => {
+  const { importLog } = require('../../examples/agent-sdk/from-log.cjs');
+  const { mkdir, symlink } = require('node:fs/promises');
+  const directory = await temp(t), folder = join(directory, 'input'), out = join(directory, 'run');
+  await mkdir(folder);
+  const file = join(folder, 'log.jsonl'), bytes = await image();
+  const input = { file: 'a.png', timestamp: 10, target };
+  await writeFile(join(folder, 'a.png'), bytes);
+  await writeFile(join(directory, 'outside.png'), bytes);
+  const paths = ['../outside.png', join(directory, 'outside.png'), 'https://example.invalid/a.jpg'];
+  if (process.platform !== 'win32') {
+    await symlink(join(directory, 'outside.png'), join(folder, 'link.png'));
+    paths.push('link.png');
+  }
+  for (const name of paths) {
+    await writeFile(file, JSON.stringify({ id: 'bad', planned: { ...input, file: name } }));
+    await assert.rejects(importLog(file, out), /inside the log|relative PNG/);
+  }
+  const current = { ...input, timestamp: 20 };
+  await writeFile(file, [
+    { id: 'a', planned: { ...input, redact: [box] }, current: { ...current, redact: [box] } },
+    { id: 'b', planned: input, current, maxGapUs: 5, regression: { kind: 'guard', expected: 'review' } },
+  ].map(row => JSON.stringify(row)).join('\n'));
+  await importLog(file, out);
+  const actions = await createAgent({ directory: join(out, 'trace') }).actions();
+  assert.deepEqual(actions.map(a => a.decision.reason), ['masked', 'too-old']);
+  assert.notEqual(actions[0].planned.sha256, sha(bytes));
+  assert.deepEqual((await readdir(join(out, 'review'))).sort(), ['001.html', '002.html', 'index.html']);
+});
