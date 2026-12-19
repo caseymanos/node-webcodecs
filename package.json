@@ -100,6 +100,8 @@
     "CMakeLists.txt",
     "README.md",
     "examples/",
+    "test/fixtures/reorder.mp4",
+    "benchmark/agent-sdk.md",
     "binding.gyp",
     "llms.txt",
     "llms-full.txt",

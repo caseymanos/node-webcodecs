@@ -22,6 +22,7 @@ Native WebCodecs API implementation for Node.js, using FFmpeg for encoding and d
 - **High performance** - Native C++ bindings with FFmpeg
 - **Backpressure support** - `encodeQueueSize`, `decodeQueueSize`, and `dequeue` events
 - **TypeScript support** - Full type definitions included
+- **[Agent SDK](examples/agent-sdk/README.md)** preserves model inputs, verifies click targets, and turns recorded failures into offline or Playwright regressions.
 
 ## Requirements
 
@@ -333,6 +334,8 @@ The native transformer scales square-pixel samples, supports integer crop rectan
 
 Use `node-webcodecs/agents` to preserve the image an agent acted on, check a target before a click, inspect a failure offline and turn it into a regression test. The SDK never clicks or calls a model. The optional Playwright adapter works with an existing page.
 
+**[Read the five-operation guide](examples/agent-sdk/README.md)** for screenshot streams, continuous audio, redaction, recording imports and test generation. In a built checkout, try `npm run demo:agents` after `npx playwright install --only-shell chromium`.
+
 ```js
 import { createAgent } from 'node-webcodecs/agents';
 import { playwrightScreen } from 'node-webcodecs/agents/playwright';
@@ -346,13 +349,14 @@ if (check.status !== 'match') {
   const event = await agent.remember({ id: 'save-1', check, outcome: 'skipped' });
   const replay = await agent.replay(event);
   console.log(replay.action.decision);
-  // After independently confirming that a different record replaced the target,
-  // save this string as a .test.cjs file and run it with node --test.
-  const source = await agent.generateRegressionTest(event, { kind: 'guard', expected: 'changed' });
 }
+
+// Later, when a review of save-1 independently confirms that the wrong record
+// replaced the target, generate this guard regression for that recorded event.
+// const source = await agent.generateRegressionTest('save-1', { kind: 'guard', expected: 'changed' });
 ```
 
-A match can miss a stale target. Recheck application identity, permissions and preconditions at execution. Treat saved images, HTML and test fixtures as sensitive. For a local Chromium example that detects a record swap and reproduces a wrong-save bug, run `npx playwright install chromium` and `npm run demo:agents` from a built checkout.
+A match can miss a stale target. Recheck application identity, permissions and preconditions at execution. Treat saved images, HTML and test fixtures as sensitive. To export a run, use `npx webcodecs-replay ./run-01 ./review` in an installed project and open `review/index.html`.
 
 ## Screen memory and replay
 

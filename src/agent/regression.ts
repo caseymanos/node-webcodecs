@@ -43,9 +43,9 @@ export function validateRegression(spec: Regression, checked: boolean): Regressi
   });
 }
 
-function fixture(frame: Observation) {
+function fixture(frame: Observation, image: number) {
   return {
-    image: frame.image().toString('base64'), timestamp: frame.timestamp,
+    image, timestamp: frame.timestamp,
     target: frame.target, redact: frame.redactions, sourceSize: frame.sourceSize,
   };
 }
@@ -76,6 +76,8 @@ test(${title}, async ({ page, baseURL }) => {
   }
 
   const d = action.decision!;
+  const images = [planned.image().toString('base64')];
+  if (planned.sha256 !== current!.sha256) images.push(current!.image().toString('base64'));
   const options = { box: d.box, threshold: d.threshold, reviewContext: d.reviewContext, maxGapUs: d.maxGapUs };
   return `// Offline fixture. Contains recorded images. Run with node --test.
 const { test } = require('node:test');
@@ -84,9 +86,10 @@ const { createAgent } = require('node-webcodecs/agents');
 
 test(${title}, async () => {
   const agent = createAgent();
-  const read = f => agent.observe({ ...f, image: Buffer.from(f.image, 'base64') });
-  const planned = await read(${JSON.stringify(fixture(planned))});
-  const current = ${d.reason === 'same-observation' ? 'planned' : 'await read(' + JSON.stringify(fixture(current!)) + ')'};
+  const images = ${JSON.stringify(images)};
+  const read = f => agent.observe({ ...f, image: Buffer.from(images[f.image], 'base64') });
+  const planned = await read(${JSON.stringify(fixture(planned, 0))});
+  const current = ${d.reason === 'same-observation' ? 'planned' : 'await read(' + JSON.stringify(fixture(current!, images.length - 1)) + ')'};
   const result = await agent.verifyBeforeClick({ planned, current, ...${JSON.stringify(options)} });
   assert.equal(result.status, ${JSON.stringify(test.expected)}, result.reason);
 });

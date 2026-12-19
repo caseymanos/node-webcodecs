@@ -146,7 +146,9 @@ async function run(policy, trial) {
     const correct = (answer.match(/\b\d{5}\b/g) || []).join('') === pages[page].code;
     const current = correct && Math.floor(finished / 1000) === page;
     const id = 'inference-' + pts;
-    await agent.remember({ planned: frame, id, outcome: current ? 'succeeded' : 'failed' });
+    await agent.remember({ planned: frame, id, modelInputSha256: sha(bytes),
+      metadata: { answer, ageMs: round(finished - due), correctAtCapture: correct },
+      outcome: current ? 'succeeded' : 'failed' });
     const row = { id, page, pts, ready: round(ready), finished: round(finished), answer, correct, current,
       age: round(finished - due), sha256: sha(bytes), audioSlices: preceding.length };
     decisions.push(row);

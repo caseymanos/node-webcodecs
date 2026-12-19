@@ -215,12 +215,25 @@ export function retain(input: TimedCapture): TimedCapture {
 
 export async function capture(
   source: ScreenInput, redact: readonly Box[] = [], maxWidth = Infinity, owned = false,
+  previous?: Observation,
 ): Promise<Observation> {
   const input = timed(typeof source === 'function' ? await source() : source);
   const { image, timestamp } = input;
   let target = input.target === undefined ? undefined : normalizeTarget(input.target);
   const extra = masks(input.redact ?? []);
   const original = input.sourceSize && size(input.sourceSize);
+
+  // Only reuse validated pixel data. Never reuse the previous target identity or time.
+  // Requiring byte equality avoids treating a visually similar screen as unchanged.
+  if (previous && image instanceof Uint8Array && !redact.length && !extra.length &&
+      !previous.redactions.length && previous.width <= maxWidth && frameData(previous).bytes.equals(image)) {
+    const { width, height, mimeType, sha256, byteLength } = previous;
+    if (original && Math.abs(original.height * width / original.width - height) > 1) {
+      throw new RangeError('sourceSize must describe a proportional full-screen resize');
+    }
+    return observation({ timestamp, width, height, sourceSize: original ?? size(previous),
+      mimeType, sha256, byteLength, target, redactions: extra }, frameData(previous));
+  }
 
   let bytes: Buffer | undefined;
   let mimeType: FrameInfo['mimeType'] = 'image/png';

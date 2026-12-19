@@ -1,0 +1,21 @@
+{
+  "actions": [
+    {
+      "id": "frame-change",
+      "label": "Compare two times in the recording",
+      "planned": 0.101,
+      "current": 0.301,
+      "after": 0.601,
+      "box": { "x": 0, "y": 0, "width": 64, "height": 48 }
+    },
+    {
+      "id": "same-frame",
+      "label": "Both timestamps resolve to one frame",
+      "planned": 0.405,
+      "current": 0.455,
+      "box": { "x": 0, "y": 0, "width": 64, "height": 48 },
+      "outcome": "skipped",
+      "regression": { "kind": "guard", "expected": "review" }
+    }
+  ]
+}

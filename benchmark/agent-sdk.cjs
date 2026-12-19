@@ -74,6 +74,11 @@ async function synth(width, height, n) {
       }),
       observeFrameAsPNG: await time(n, () => agent.observe(frame)),
       verifyOnly: await time(n * 10, () => agent.verifyBeforeClick(request), 50),
+      identicalPNGAndVerify: await time(n, async () => {
+        const result = await agent.verifyBeforeClick({ planned, current: inputs[0], box });
+        assert.equal(result.status, 'match');
+        assert.notEqual(result.current, planned);
+      }),
       freshPNGAndVerify: await time(n, async i => {
         const result = await agent.verifyBeforeClick({ planned, current: inputs[i + 10], box });
         assert.equal(result.status, 'match');

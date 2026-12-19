@@ -30,6 +30,7 @@ export function renderReplay({ action, planned, current, after }: Replay): strin
   const comparable = (f: Observation) => f.width === planned.width && f.height === planned.height &&
     f.sourceSize.width === planned.sourceSize.width && f.sourceSize.height === planned.sourceSize.height;
   const canZoom = box && [current, after].every(f => !f || comparable(f));
+  const first = action.modelInputSha256 ? 'Model input' : 'Planning image';
   const panel = (name: string, frame: Observation) => {
     const { width, height, target } = frame;
     const rect = box && comparable(frame) ? box : undefined;
@@ -49,7 +50,7 @@ export function renderReplay({ action, planned, current, after }: Replay): strin
     const key = target?.key;
     const identity = key && planned.target?.key
       ? key === planned.target.key ? 'Same record key' : 'Different record key' : undefined;
-    const detail = frame === planned && name === 'Model input'
+    const detail = name === first
       ? (target?.testId ? 'Control · ' + target.testId : 'Recorded input')
       : [frame.sha256 === planned.sha256 ? 'Identical image' : 'Different image',
         target?.state && target.state !== 'visible' ? target.state : identity].filter(Boolean).join(' · ');
@@ -82,9 +83,11 @@ figure{margin:0;min-width:0;background:#fff;border:1px solid #d5ddda;padding:16p
 figcaption{display:flex;justify-content:space-between;gap:8px;font-variant-numeric:tabular-nums}
 .shot{position:relative;overflow:hidden;margin:14px 0}.image{position:relative}img{display:block;width:100%}
 i{position:absolute;outline:2px solid #eb5628;box-shadow:0 0 0 3px #fff}
-#target:not(:checked)~main i{display:none}#zoom:checked~main{display:block}#zoom:checked~main figure{margin-bottom:16px}
-#focus:checked~main .shot{aspect-ratio:var(--ratio)}#focus:checked~main .image{width:var(--w);position:absolute;top:var(--y);left:var(--x)}
-input{accent-color:#206756;margin:0 6px 0 0}label{margin-right:18px;display:inline-block;cursor:pointer}
+.controls{display:flex;flex-wrap:wrap;gap:8px 18px}.controls:has(#target:not(:checked))~main i{display:none}
+.controls:has(#zoom:checked)~main{display:block}.controls:has(#zoom:checked)~main figure{margin-bottom:16px}
+.controls:has(#focus:checked)~main .shot{aspect-ratio:var(--ratio)}
+.controls:has(#focus:checked)~main .image{width:var(--w);position:absolute;top:var(--y);left:var(--x)}
+input{accent-color:#206756;margin:0 6px 0 0}label{display:inline-flex;align-items:center;cursor:pointer}
 details{margin-top:22px}figure details{font-size:13px;margin-top:3px}summary{cursor:pointer}
 .note{font-size:14px;font-weight:550;margin-bottom:3px}code{font-size:12px}pre{white-space:pre-wrap;overflow-wrap:anywhere}
 </style></head><body>
@@ -95,9 +98,10 @@ ${d ? `<p><strong>${escape(d.status.toUpperCase())} &nbsp;·&nbsp; ${escape(expl
 ${action.outcome === 'unknown' ? '<p>The outcome is unknown. Check the application before retrying.</p>' : ''}
 </header>
 ${fields.length ? '<dl>' + fields.map(([k, v]) => `<div><dt>${escape(String(k))}</dt><dd>${escape(String(v))}</dd></div>`).join('') + '</dl>' : ''}
-${box ? '<input type="checkbox" id="target" checked><label for="target">Original target</label>' : ''}
-${canZoom ? '<input type="checkbox" id="focus"><label for="focus">Zoom to target</label>' : ''}
-<input type="checkbox" id="zoom"><label for="zoom">Single column</label>
-<main>${panel('Model input', planned)}${current ? panel('Pre-click check', current) : ''}${after ? panel('Outcome', after) : ''}</main>
+<div class="controls">
+${box ? '<label><input type="checkbox" id="target" checked>Original target</label>' : ''}
+${canZoom ? '<label><input type="checkbox" id="focus">Zoom to target</label>' : ''}
+<label><input type="checkbox" id="zoom">Single column</label></div>
+<main>${panel(first, planned)}${current ? panel('Pre-click check', current) : ''}${after ? panel('Outcome', after) : ''}</main>
 <details><summary>Action metadata</summary><pre>${escape(JSON.stringify(action, null, 2))}</pre></details></body></html>`;
 }

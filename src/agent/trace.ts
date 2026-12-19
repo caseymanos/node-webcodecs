@@ -16,6 +16,8 @@ export type ActionInput = {
   readonly id: string;
   readonly label?: string;
   readonly metadata?: ActionMetadata;
+  /** Optional SHA-256 computed independently from the exact bytes in the model request. */
+  readonly modelInputSha256?: string;
   /** An application-supplied outcome. A visual match does not imply success. */
   readonly outcome?: Outcome;
   readonly after?: Observation;
@@ -29,6 +31,7 @@ export interface Action {
   readonly id: string;
   readonly label?: string;
   readonly metadata?: ActionMetadata;
+  readonly modelInputSha256?: string;
   readonly outcome: Outcome;
   readonly planned: FrameInfo;
   readonly current?: FrameInfo;
@@ -80,6 +83,12 @@ function prepare(input: ActionInput): RecordData {
   const planned = check?.planned ?? input.planned;
   const current = check?.current;
   if (!planned) throw new TypeError('A check or a planned observation is required');
+  if (input.modelInputSha256 !== undefined && input.modelInputSha256 !== planned.sha256) {
+    throw new Error('Model input checksum does not match the planning image');
+  }
+  if (input.regression?.kind === 'playwright' && !input.regression.click && !planned.target?.testId) {
+    throw new TypeError('Provide a click test ID or record a Playwright target');
+  }
   if (after && after.timestamp < (current ?? planned).timestamp) {
     throw new RangeError('Outcome frame precedes the action');
   }
@@ -96,7 +105,8 @@ function prepare(input: ActionInput): RecordData {
   const action: Action = Object.freeze({
     id: textField(input.id, 'id'),
     label: input.label === undefined ? undefined : textField(input.label, 'label', 1024),
-    metadata: metadata(input.metadata), outcome, planned: frameInfo(planned), current: current && frameInfo(current),
+    metadata: metadata(input.metadata), modelInputSha256: input.modelInputSha256,
+    outcome, planned: frameInfo(planned), current: current && frameInfo(current),
     decision, after: after && frameInfo(after),
     regression: input.regression === undefined ? undefined : validateRegression(input.regression, !!check),
   });

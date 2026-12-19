@@ -179,7 +179,8 @@ export class Agent {
   async verifyBeforeClick(request: ClickRequest): Promise<ClickCheck> {
     const args = { ...request, box: request.box && validBox(request.box) };
     this.checkMasks(args.planned);
-    const current = isObservation(args.current) ? args.current : await this.observe(args.current);
+    const current = isObservation(args.current) ? args.current
+      : await capture(args.current, this.redact, this.maxWidth, false, args.planned);
     this.checkMasks(current);
     return verify(args, current);
   }

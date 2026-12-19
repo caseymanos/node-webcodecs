@@ -277,13 +277,14 @@ test('generated offline tests reproduce the guard, including a counterfactual fa
   const { NODE_TEST_CONTEXT, ...env } = process.env;
   const exec = (file, args) => promisify(execFile)(file, args, { env });
   const source = await agent.generateRegressionTest(action);
+  assert.equal(source.split(planned.image().toString('base64')).length, 2);
   assert.equal((await agent.generateRegressionTest(action.id)), source);
-  assert.match((await exec(process.execPath, ['-e', source])).stdout, /# pass 1/);
+  assert.match((await exec(process.execPath, ['-e', source])).stdout, /pass 1/);
   const bad = await agent.generateRegressionTest(action, { kind: 'guard', expected: 'match' });
-  await assert.rejects(exec(process.execPath, ['-e', bad]), e => /# fail 1/.test(e.stdout));
+  await assert.rejects(exec(process.execPath, ['-e', bad]), e => /fail 1/.test(e.stdout));
   const reused = await agent.remember({ id: 'reused', check: await agent.verifyBeforeClick({ planned, current: planned }) });
   const same = await agent.generateRegressionTest(reused, { kind: 'guard', expected: 'review' });
-  assert.match((await exec(process.execPath, ['-e', same])).stdout, /# pass 1/);
+  assert.match((await exec(process.execPath, ['-e', same])).stdout, /pass 1/);
 });
 
 test('regression generation requires an independent oracle and emits only declared steps', async () => {
@@ -516,7 +517,7 @@ test('custom metadata is copied, bounded and escaped in the review and action pa
   await agent.remember({ id: '../duplicate', planned });
   const output = join(directory, 'review');
   const index = await readFile(await review(directory, output), 'utf8');
-  assert.match(index, /1 repeated inputs/);
+  assert.match(index, /1 repeated input\b/);
   assert.doesNotMatch(index, /<script>/);
   assert.deepEqual((await readdir(output)).sort(), ['001.html', '002.html', 'index.html']);
   assert.doesNotMatch(replay.toHTML(), /<script>/);
@@ -578,4 +579,62 @@ test('timestamped video capture envelopes transfer ownership and keep their appl
     await assert.rejects(createAgent().observe(stream({ image: bad, timestamp: .5 }), { mode }), /microseconds/);
     assert.equal(bad.format, null);
   }
+});
+
+test('equal compressed bytes reuse pixels without borrowing identity, viewport, masks or time', async () => {
+  const agent = createAgent();
+  for (const format of ['png', 'jpeg']) {
+    const input = await image(null, null, format);
+    const planned = await agent.observe({ image: input, timestamp: 5, target });
+    const compare = data => agent.verifyBeforeClick({ planned, current: { image: input, timestamp: 10, target, ...data } });
+    const same = await compare({});
+    assert.notEqual(same.current, planned);
+    assert.equal(same.current.timestamp, 10);
+    assert.equal(same.gapUs, 5);
+    assert.equal(same.current.mimeType, planned.mimeType);
+    assert.equal((await compare({ target: undefined })).reason, 'identity-unavailable');
+    assert.equal((await compare({ target: { ...target, key: 'next' } })).reason, 'identity');
+    assert.equal((await compare({ sourceSize: { width: 320, height: 128 } })).reason, 'viewport');
+    assert.equal((await compare({ redact: [box] })).reason, 'masked');
+    const differentMask = await compare({ redact: [window(130, 0, 4, 4)] });
+    assert.notEqual(differentMask.current.sha256, planned.sha256);
+    await assert.rejects(compare({ timestamp: 4 }), /order/);
+    const snapshot = same.current.image();
+    input.fill(1);
+    assert.deepEqual(same.current.image(), snapshot);
+    assert.deepEqual(planned.image(), snapshot);
+  }
+});
+
+test('a model-input claim must match the exact submitted bytes', async () => {
+  const agent = createAgent();
+  const planned = await agent.observe(await image());
+  const other = await image(box);
+  await assert.rejects(agent.remember({ id: 'mismatch', planned, modelInputSha256: sha(other) }), /checksum/);
+  assert.equal((await agent.actions()).length, 0);
+  const action = await agent.remember({ id: 'valid', planned, modelInputSha256: sha(planned.image()) });
+  assert.match((await agent.replay(action)).toHTML(), />Model input</);
+  const ordinary = await agent.remember({ id: 'unconfirmed', planned });
+  assert.match((await agent.replay(ordinary)).toHTML(), />Planning image</);
+});
+
+test('video markers resolve to exact timestamps, and a repeated source frame requires review', async t => {
+  const directory = await temp(t);
+  const out = join(directory, 'result');
+  const exec = promisify(execFile);
+  const importer = join(__dirname, '../../examples/agent-sdk/from-recording.mjs');
+  const movie = join(__dirname, '../fixtures/reorder.mp4');
+  const markers = join(__dirname, '../../examples/agent-sdk/markers.json');
+  await exec(process.execPath, [importer, movie, markers, out]);
+  const agent = createAgent({ directory: join(out, 'trace') });
+  const changed = await agent.replay('frame-change');
+  assert.deepEqual([changed.planned.timestamp, changed.current.timestamp, changed.after.timestamp],
+    [100000, 300000, 600000]);
+  assert.equal(changed.action.modelInputSha256, undefined);
+  assert.match(changed.toHTML(), /Video reconstruction/);
+  assert.equal((await agent.replay('same-frame')).action.decision.reason, 'same-observation');
+  assert.ok((await readdir(join(out, 'review'))).includes('002.test.cjs'));
+  const bad = join(directory, 'bad.json');
+  await writeFile(bad, JSON.stringify({ actions: [{ id: 'late', planned: 1 }] }));
+  await assert.rejects(exec(process.execPath, [importer, movie, bad, join(directory, 'other')]), /timeline/);
 });

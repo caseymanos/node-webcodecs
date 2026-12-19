@@ -118,6 +118,10 @@ test('the generated app regression fails on the bug and passes after the fix, un
   await page.goto(pathToFileURL(join(result.output, 'wrong-draft.html')).href);
   assert.equal(await page.locator('img').count(), 3);
   assert.ok(await page.locator('img').evaluateAll(imgs => imgs.every(i => i.naturalWidth === 580)));
+  const initialWidth = (await page.locator('img').first().boundingBox()).width;
+  await page.getByLabel('Zoom to target').check();
+  assert.ok((await page.locator('img').first().boundingBox()).width > initialWidth);
+  await page.getByLabel('Zoom to target').uncheck();
   await page.getByLabel('Original target').uncheck();
   assert.equal(await page.locator('figure i').first().isVisible(), false);
   await page.getByLabel('Single column').check();

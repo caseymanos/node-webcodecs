@@ -16,12 +16,12 @@ function index(rows) {
   const table = rows.map(({ name, action: a, replay, prior, test }) => {
     const d = a.decision;
     return `<tr class="${escape(a.outcome)}">
-      <td>${name}</td>
-      <td><a href="${replay}">${escape(a.label || a.id)}</a><small>${a.planned.timestamp} µs</small></td>
-      <td>${prior ? 'Same image as <a href="' + prior.replay + '">' + prior.name + '</a>' : 'First occurrence'}</td>
-      <td>${d ? escape(d.status + ' · ' + d.reason) : '—'}</td>
-      <td><b>${escape(a.outcome)}</b></td>
-      <td>${test ? '<a href="' + test + '" download>' + escape(a.regression.kind) + '</a>' : '—'}</td>
+      <td data-label="Step">${name}</td>
+      <td data-label="Action"><div><a href="${replay}">${escape(a.label || a.id)}</a><small>${a.planned.timestamp} µs</small></div></td>
+      <td data-label="Planning image"><div>${prior ? 'Same image as <a href="' + prior.replay + '">' + prior.name + '</a>' : 'First occurrence'}</div></td>
+      <td data-label="Pre-click check">${d ? escape(d.status + ' · ' + d.reason) : '—'}</td>
+      <td data-label="Outcome"><b>${escape(a.outcome)}</b></td>
+      <td data-label="Test">${test ? '<a href="' + test + '" download>' + escape(a.regression.kind) + '</a>' : '—'}</td>
     </tr>`;
   }).join('');
   return `<!doctype html><html lang="en"><head><meta charset="utf-8">
@@ -37,11 +37,17 @@ table{width:100%;text-align:left;border-collapse:collapse;background:#fff}th,td{
 th{font-size:13px;background:#edf2f0}td:nth-child(2){min-width:170px;overflow-wrap:anywhere}
 td:nth-child(2) a{font-weight:600}td:first-child{color:#4d6362}.failed b{color:#aa3124}.skipped b{color:#84502c}
 label{cursor:pointer}input{accent-color:#206756}#open:checked~section .succeeded{display:none}
+@media(max-width:920px){
+ table,tbody,tr{display:block;background:transparent}thead{position:absolute;clip-path:inset(100%);width:1px;height:1px;overflow:hidden}
+ tr{margin-bottom:14px;padding:12px 16px;background:white;border:1px solid #d5ddda;border-radius:10px}
+ td{display:grid;grid-template-columns:minmax(92px,34%) 1fr;gap:10px;border:none;padding:5px 0;overflow-wrap:anywhere}
+ td:before{content:attr(data-label);font-size:13px;font-weight:600;color:#46625f;padding-top:2px}
+}
 </style></head><body>
-<header><h1>Action history</h1><p>${rows.length} recorded &nbsp;·&nbsp; ${n('failed')} failed &nbsp;·&nbsp; ${n('skipped')} skipped &nbsp;·&nbsp; ${n('unknown')} unknown &nbsp;·&nbsp; ${repeated} repeated inputs</p></header>
+<header><h1>Action history</h1><p>${rows.length} recorded &nbsp;·&nbsp; ${n('failed')} failed &nbsp;·&nbsp; ${n('skipped')} skipped &nbsp;·&nbsp; ${n('unknown')} unknown &nbsp;·&nbsp; ${repeated} repeated input${repeated === 1 ? '' : 's'}</p></header>
 <p>Open an action to inspect the original images. Repeated inputs have identical image bytes. The page state, target identity and instructions can still differ.</p>
 <input id="open" type="checkbox"> <label for="open">Hide successes</label>
-<section><table><thead><tr><th>Step</th><th>Action</th><th>Model input</th><th>Pre-click check</th><th>Outcome</th><th>Test</th></tr></thead><tbody>${table}</tbody></table></section>
+<section><table><thead><tr><th>Step</th><th>Action</th><th>Planning image</th><th>Pre-click check</th><th>Outcome</th><th>Test</th></tr></thead><tbody>${table}</tbody></table></section>
 ${rows.some(row => row.test) ? '<p>Review generated tests before running them. Browser tests click controls and require a disposable fixture.</p>' : ''}
 </body></html>`;
 }
