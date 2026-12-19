@@ -46,7 +46,7 @@ export function validateRegression(spec: Regression, checked: boolean): Regressi
 function fixture(frame: Observation) {
   return {
     image: frame.image().toString('base64'), timestamp: frame.timestamp,
-    target: frame.target, redact: frame.redactions,
+    target: frame.target, redact: frame.redactions, sourceSize: frame.sourceSize,
   };
 }
 

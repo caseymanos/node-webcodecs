@@ -7,8 +7,7 @@ const { mkdir, mkdtemp, readFile, rm, symlink, writeFile } = require('node:fs/pr
 const { createServer } = require('node:http');
 const { tmpdir } = require('node:os');
 const { join, resolve, dirname, delimiter } = require('node:path');
-const { promisify } = require('node:util');
-const { stripVTControlCharacters } = require('node:util');
+const { promisify, stripVTControlCharacters } = require('node:util');
 const { chromium } = require('playwright');
 const { createAgent } = require('node-webcodecs/agents');
 const { playwrightScreen } = require('node-webcodecs/agents/playwright');
@@ -31,6 +30,7 @@ async function record(page, directory, baseURL) {
   assert.equal(swapped.reason, 'identity');
   await agent.remember({
     id: 'stale-target', label: 'A different draft took the same button',
+    metadata: { proposed: 'Save draft A', executed: false },
     check: swapped, outcome: 'skipped', regression: { kind: 'guard', expected: 'changed' },
   });
   assert.equal(await page.getByTestId('status').textContent(), 'Unsaved changes');
@@ -45,6 +45,7 @@ async function record(page, directory, baseURL) {
   assert.equal(await page.getByTestId('status').textContent(), 'Saved draft B');
   await agent.remember({
     id: 'wrong-draft', label: 'Saving draft A updated draft B',
+    metadata: { proposed: 'Save draft A', executed: true, observed: 'Saved draft B' },
     check, after, outcome: 'failed',
     regression: { kind: 'playwright', path: '/review', expect: { testId: 'status', text: 'Saved draft A' } },
   });

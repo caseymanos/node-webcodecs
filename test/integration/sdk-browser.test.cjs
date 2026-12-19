@@ -125,3 +125,39 @@ test('the generated app regression fails on the bug and passes after the fix, un
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   assert.deepEqual(requests, []);
 });
+
+test('source coordinates survive device scaling and a second resize for the model', async t => {
+  const { screen, planned: full } = await setup(t);
+  const agent = createAgent({ maxWidth: 320 });
+  const planned = await agent.observe(screen);
+  const check = await agent.verifyBeforeClick({ planned, current: screen });
+  assert.equal(check.status, 'match');
+  assert.deepEqual(planned.sourceSize, { width: 640, height: 400 });
+  assert.equal(planned.width, 320);
+  assert.deepEqual(check.sourceBox, full.target.box);
+});
+
+test('the same target after navigation requires review without storing the path or query', async t => {
+  const { page, screen, agent, planned } = await setup(t);
+  const plain = playwrightScreen(page);
+  const snapshot = await agent.observe(plain);
+  await page.evaluate(() => { location.hash = 'private-identifier'; });
+  const changed = await agent.verifyBeforeClick({ planned, current: screen });
+  assert.equal(changed.reason, 'document');
+  assert.equal(changed.status, 'review');
+  assert.equal(changed.planned.sha256, changed.current.sha256);
+  assert.ok(!JSON.stringify(changed).includes('private-identifier'));
+  const unkeyed = await agent.verifyBeforeClick({ planned: snapshot, current: plain, box: planned.target.box });
+  assert.equal(unkeyed.reason, 'document');
+  const now = await agent.observe(screen);
+  await page.reload();
+  assert.equal((await agent.verifyBeforeClick({ planned: now, current: screen })).reason, 'document');
+});
+
+test('a transparent ancestor prevents a match even if the button is hit-testable', async t => {
+  const { page, screen, planned, agent } = await setup(t);
+  await page.locator('footer').evaluate(el => { el.style.opacity = '0'; });
+  const result = await agent.verifyBeforeClick({ planned, current: screen });
+  assert.equal(result.status, 'review');
+  assert.equal(result.current.target.state, 'obscured');
+});

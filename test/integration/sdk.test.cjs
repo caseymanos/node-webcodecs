@@ -400,3 +400,139 @@ test('an idle producer does not hide cancellation or a failed consumer, even if 
     assert.equal(late.format, null);
   }
 });
+
+test('resizing tracks the source coordinates and keeps the original model input through replay', async t => {
+  const directory = await temp(t);
+  const agent = createAgent({ maxWidth: 80, directory });
+  const png = await image();
+  const planned = await agent.observe({ image: png, target });
+  assert.deepEqual(planned.sourceSize, { width: 160, height: 64 });
+  assert.equal(planned.width, 80);
+  assert.equal(planned.height, 32);
+  assert.deepEqual(planned.target.box, window(2, 6, 10, 5));
+  const check = await agent.verifyBeforeClick({ planned, current: { image: await image(box), target } });
+  assert.equal(check.reason, 'pixels');
+  assert.deepEqual(check.sourceBox, box);
+  const action = await agent.remember({ id: 'resized', check });
+  const archive = createAgent({ directory });
+  const { planned: p, current } = await archive.replay(action);
+  assert.deepEqual(p.image(), planned.image());
+  const again = await archive.verifyBeforeClick({ planned: p, current });
+  assert.equal(again.targetDiff, check.targetDiff);
+  assert.equal(again.contextDiff, check.contextDiff);
+  assert.deepEqual(again.sourceBox, box);
+  const external = await archive.observe({ image: p.image(), sourceSize: p.sourceSize });
+  const mapped = await archive.verifyBeforeClick({ planned: external, current: await archive.observe({
+    image: p.image(), sourceSize: p.sourceSize,
+  }), box: p.target.box });
+  assert.deepEqual(mapped.sourceBox, box);
+  const differentViewport = await archive.observe(p.image());
+  assert.equal((await archive.verifyBeforeClick({ planned: p, current: differentViewport })).reason, 'viewport');
+  await assert.rejects(agent.observe({ image: png, sourceSize: { width: 10, height: 11 } }), /proportional/);
+  assert.throws(() => createAgent({ maxWidth: -1 }), /maxWidth/);
+});
+
+test('resampling cannot leak colors from a masked source and replay enforces required masks', async t => {
+  const directory = await temp(t);
+  const agent = createAgent({ maxWidth: 73, redact: [box], directory });
+  const planned = await agent.observe({ image: await image(box, [255, 0, 0, 255]), target });
+  const current = await agent.observe({ image: await image(box, [0, 0, 255, 255]), target });
+  assert.equal(planned.sha256, current.sha256);
+  const check = await agent.verifyBeforeClick({ planned, current });
+  assert.equal(check.reason, 'masked');
+  await agent.remember({ id: 'masked', check });
+  assert.equal((await agent.replay('masked')).planned.sha256, planned.sha256);
+  const unsafe = createAgent({ directory });
+  await unsafe.remember({ id: 'raw', planned: await unsafe.observe(await image()) });
+  await assert.rejects(agent.replay('raw'), /redactions/);
+});
+
+test('stream resizing and a pre-resized PNG both map back to the source', async () => {
+  const agent = createAgent({ maxWidth: 80 });
+  const frame = video(123);
+  const { last } = await agent.observe(stream(frame));
+  assert.equal(last.width, 80);
+  assert.equal(last.height, 32);
+  assert.equal(last.timestamp, 123);
+  assert.equal(frame.format, null);
+  const request = { planned: last, current: { image: last.image(), sourceSize: last.sourceSize }, box: window(2, 6, 10, 5) };
+  assert.deepEqual((await agent.verifyBeforeClick(request)).sourceBox, box);
+});
+
+test('audio continues while a vision decision is blocked, and callback samples are isolated', async () => {
+  let resume;
+  const gate = new Promise(resolve => { resume = resolve; });
+  const observed = [], heard = [];
+  const chunks = Array.from({ length: 20 }, (_, i) => pcm(i * 500));
+  async function* source() {
+    yield video(0);
+    for (const chunk of chunks) {
+      const next = chunk.timestamp + 500;
+      yield chunk;
+      yield video(next);
+    }
+    resume();
+  }
+  const stats = await createAgent().observe(source(), { fps: Infinity, audioWindowUs: 500,
+    onAudio(slice) {
+      heard.push(slice.timestamp);
+      slice.samples.fill(0);
+    },
+    async onFrame(frame, audio) {
+      await gate;
+      observed.push([frame.timestamp, audio.flatMap(c => Array.from(c.samples))]);
+    },
+  });
+  assert.equal(stats.audioChunks, 20);
+  assert.equal(stats.replaced, 19);
+  assert.deepEqual(heard, Array.from({ length: 20 }, (_, i) => i * 500));
+  assert.deepEqual(observed, [[0, []], [10000, [1, 5, 2, 6, 3, 7, 4, 8]]]);
+  assert.ok(chunks.every(f => f.format === null));
+  const chunk = pcm(0);
+  await assert.rejects(createAgent().observe(stream(chunk), {
+    onAudio: async () => { throw Error('transcriber failed'); },
+  }), /transcriber failed/);
+  assert.equal(chunk.format, null);
+});
+
+test('custom metadata is copied, bounded and escaped in the review and action pages', async t => {
+  const { review } = require('../../examples/agent-sdk/review.cjs');
+  const directory = await temp(t);
+  const agent = createAgent({ directory });
+  const planned = await agent.observe({ image: await image(), target });
+  const fields = { execution: false, n: 42, text: '<script>alert(1)</script>', other: null };
+  const check = await agent.verifyBeforeClick({ planned, current: planned });
+  const action = await agent.remember({ id: '<script>1</script>', check, metadata: fields, outcome: 'skipped',
+    regression: { kind: 'guard', expected: 'review' } });
+  fields.n = 1;
+  assert.equal(action.metadata.n, 42);
+  const replay = await agent.replay(action);
+  assert.equal(replay.current, replay.planned);
+  assert.ok(Object.isFrozen(replay.action.metadata));
+  assert.equal((await agent.verifyBeforeClick(replay)).reason, 'same-observation');
+  for (const metadata of [{ a: {} }, { a: NaN }, { a: 'x'.repeat(1025) }, [], null]) {
+    await assert.rejects(agent.remember({ id: 'invalid', planned, metadata }), /metadata/);
+  }
+  await agent.remember({ id: '../duplicate', planned });
+  const output = join(directory, 'review');
+  const index = await readFile(await review(directory, output), 'utf8');
+  assert.match(index, /1 repeated inputs/);
+  assert.doesNotMatch(index, /<script>/);
+  assert.deepEqual((await readdir(output)).sort(), ['001.html', '002.html', 'index.html']);
+  assert.doesNotMatch(replay.toHTML(), /<script>/);
+  assert.match(replay.toHTML(), /&lt;script&gt;alert/);
+  await assert.rejects(review(directory, output), /EEXIST/);
+  const withTests = join(directory, 'tests');
+  await review(directory, withTests, { tests: true });
+  assert.match((await readdir(withTests)).join(','), /\.test\.cjs/);
+});
+
+test('a change from red to equally bright green is visible to the click guard', async () => {
+  const agent = createAgent();
+  const planned = await agent.observe(await image(box, [255, 0, 0, 255]));
+  const current = await agent.observe(await image(box, [0, 130, 0, 255]));
+  const result = await agent.verifyBeforeClick({ planned, current, box });
+  assert.equal(result.reason, 'pixels');
+  assert.equal(result.targetDiff, 1);
+  assert.equal(result.contextDiff, 200 / (88 * 38));
+});

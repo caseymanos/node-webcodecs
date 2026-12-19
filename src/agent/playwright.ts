@@ -24,7 +24,8 @@ async function inspect(page: Page, testId: string, keyAttribute?: string): Promi
     const cx = x + width / 2, cy = y + height / 2;
     const hit = document.elementFromPoint(cx, cy);
     const style = getComputedStyle(el);
-    if (!hit || !el.contains(hit) || style.visibility !== 'visible' || Number(style.opacity) === 0) {
+    if (!hit || !el.contains(hit) || style.visibility !== 'visible' || Number(style.opacity) === 0 ||
+        (el.checkVisibility && !el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }))) {
       return { box, state: 'obscured' } as const;
     }
     if (el.matches(':disabled') || el.closest('[aria-disabled="true"], [inert]')) {
@@ -32,11 +33,17 @@ async function inspect(page: Page, testId: string, keyAttribute?: string): Promi
     }
     const key = attribute ? el.getAttribute(attribute) : undefined;
     if (attribute && !key) return { box, state: 'unknown' } as const;
-    return { box, state: 'visible', key } as const;
+    return { box, state: 'visible', key, scope: [location.href, performance.timeOrigin] } as const;
   }, keyAttribute);
   // Avoid serializing application record IDs verbatim into traces.
   const key = found.key ? digest(found.key) : undefined;
-  return { testId, state: found.state, box: found.box, key };
+  const scope = found.scope ? digest(JSON.stringify(found.scope)) : undefined;
+  return { testId, state: found.state, box: found.box, key, scope };
+}
+
+async function viewport(page: Page): Promise<Target> {
+  const scope = await page.evaluate(() => [location.href, performance.timeOrigin]);
+  return { scope: digest(JSON.stringify(scope)) };
 }
 
 /** Read-only Playwright adapter. Does not scroll, click, or wait for a missing target. */
@@ -51,7 +58,7 @@ export function playwrightScreen(page: Page, options: PlaywrightScreenOptions = 
   const mask = maskIds.map(id => page.getByTestId(id));
   async function read() {
     const [target, ...hidden] = await Promise.all([
-      testId ? inspect(page, testId, keyAttribute) : undefined,
+      testId ? inspect(page, testId, keyAttribute) : viewport(page),
       ...maskIds.map(id => inspect(page, id)),
     ]);
     const redact = hidden.map((t): Box => {

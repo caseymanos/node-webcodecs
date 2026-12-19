@@ -1,9 +1,9 @@
-import { Box, frameData, inside, Observation, ScreenInput, validBox } from './frame';
+import { Box, frameData, framePixels, inside, Observation, project, ScreenInput, validBox } from './frame';
 
 export type Verdict = 'match' | 'changed' | 'review';
 export type DecisionReason =
   | 'unchanged' | 'pixels' | 'context' | 'identity' | 'identity-unavailable'
-  | 'moved' | 'viewport' | 'unavailable' | 'masked' | 'too-old' | 'same-observation';
+  | 'moved' | 'document' | 'viewport' | 'unavailable' | 'masked' | 'too-old' | 'same-observation';
 
 export interface ClickRequest {
   /** Pin the observation that was actually given to the planner. */
@@ -24,6 +24,8 @@ export interface Decision {
   readonly status: Verdict;
   readonly reason: DecisionReason;
   readonly box: Box;
+  /** Unrounded target mapped to original viewport pixels. */
+  readonly sourceBox: Box;
   readonly gapUs: number;
   readonly threshold: number;
   readonly reviewContext: boolean;
@@ -76,25 +78,38 @@ function luma(data: Buffer, i: number): number {
   return (19595 * data[i] + 38470 * data[i + 1] + 7471 * data[i + 2] + 32768) >>> 16;
 }
 
-function difference(a: Buffer, b: Buffer, stride: number, rect: Box): number {
-  let count = 0;
+function differences(a: Buffer, b: Buffer, stride: number, rect: Box, target: Box) {
+  let contextCount = 0, targetCount = 0;
   const { x, y, width, height } = rect;
+  // Most screens are static. A single word comparison skips unchanged pixels.
+  // A Buffer need not be aligned, so keep a byte-wise fallback.
+  const pa = a.byteOffset % 4 ? null : new Uint32Array(a.buffer, a.byteOffset, a.length / 4);
+  const pb = b.byteOffset % 4 ? null : new Uint32Array(b.buffer, b.byteOffset, b.length / 4);
   for (let row = y; row < y + height; row++) {
-    const start = 4 * (row * stride + x), end = start + 4 * width;
-    for (let i = start; i < end; i += 4) {
-      if (Math.abs(luma(a, i) - luma(b, i)) > 24 || Math.abs(a[i + 3] - b[i + 3]) > 24) {
-        count++;
+    const base = row * stride, start = base + x, end = start + width;
+    const inBounds = row >= target.y && row < target.y + target.height;
+    const left = base + target.x, right = left + target.width;
+    for (let p = start; p < end; p++) {
+      if (pa && pb && pa[p] === pb[p]) continue;
+      const i = p * 4;
+      // Equal-luminance color changes can reverse the meaning of a control.
+      if (Math.abs(luma(a, i) - luma(b, i)) > 24 || Math.abs(a[i + 3] - b[i + 3]) > 24 ||
+          Math.abs(a[i] - b[i]) > 72 || Math.abs(a[i + 1] - b[i + 1]) > 72 ||
+          Math.abs(a[i + 2] - b[i + 2]) > 72) {
+        contextCount++;
+        if (inBounds && p >= left && p < right) targetCount++;
       }
     }
   }
-  return count / (width * height);
+  return { targetDiff: targetCount / (target.width * target.height),
+    contextDiff: contextCount / (width * height) };
 }
 
-export function verify(
+export async function verify(
   { planned, box, threshold = 0.005, reviewContext = true, maxGapUs }: ClickRequest,
   current: Observation,
-): ClickCheck {
-  const a = frameData(planned), b = frameData(current);
+): Promise<ClickCheck> {
+  const left = frameData(planned), right = frameData(current);
   const gapUs = current.timestamp - planned.timestamp;
   if (gapUs < 0 || !Number.isSafeInteger(gapUs)) throw new RangeError('Invalid observation order');
   if (!(threshold > 0 && threshold <= 1) || typeof threshold !== 'number') {
@@ -118,7 +133,8 @@ export function verify(
   let targetDiff: number | undefined, contextDiff: number | undefined;
   const finish = (status: Verdict, reason: DecisionReason): ClickCheck => {
     const result = Object.freeze({
-      planned, current, status, reason, box: target, gapUs, threshold, reviewContext, maxGapUs,
+      planned, current, status, reason, box: target, sourceBox: project(raw, planned, planned.sourceSize),
+      gapUs, threshold, reviewContext, maxGapUs,
       targetDiff, contextDiff,
     });
     checks.add(result);
@@ -126,7 +142,8 @@ export function verify(
   };
 
   if (planned === current) return finish('review', 'same-observation');
-  if (planned.width !== current.width || planned.height !== current.height) {
+  if (planned.width !== current.width || planned.height !== current.height ||
+      planned.sourceSize.width !== current.sourceSize.width || planned.sourceSize.height !== current.sourceSize.height) {
     return finish('review', 'viewport');
   }
   if ([...planned.redactions, ...current.redactions].some(mask => intersects(mask, target))) {
@@ -135,14 +152,18 @@ export function verify(
   if (planned.sha256 === current.sha256) {
     targetDiff = contextDiff = 0;
   } else {
-    targetDiff = difference(a.rgba, b.rgba, planned.width, target);
-    contextDiff = difference(a.rgba, b.rgba, planned.width,
-      contextBox(target, planned.width, planned.height));
+    const a = left.rgba ?? await framePixels(planned);
+    const b = right.rgba ?? await framePixels(current);
+    ({ targetDiff, contextDiff } = differences(a, b, planned.width,
+      contextBox(target, planned.width, planned.height), target));
   }
 
   // Pixel equality cannot establish identity. A row can be replaced by an identical-looking row.
   if ((from?.state && from.state !== 'visible') || (to?.state && to.state !== 'visible')) {
     return finish('review', 'unavailable');
+  }
+  if ((from?.state && !to?.state) || (from?.box && !to?.box && from.testId)) {
+    return finish('review', 'identity-unavailable');
   }
   for (const field of ['testId', 'key'] as const) {
     if (from?.[field] !== undefined && to?.[field] === undefined) {
@@ -153,6 +174,8 @@ export function verify(
     }
   }
   if (to?.box && !sameBox(target, grid(to.box))) return finish('changed', 'moved');
+  if (from?.scope && !to?.scope) return finish('review', 'identity-unavailable');
+  if (from?.scope && from.scope !== to?.scope) return finish('review', 'document');
   if (targetDiff >= threshold) return finish('changed', 'pixels');
   if (maxGapUs !== undefined && gapUs > maxGapUs) return finish('review', 'too-old');
   if (reviewContext && contextDiff >= threshold) return finish('review', 'context');

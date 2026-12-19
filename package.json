@@ -29,7 +29,11 @@
     "test:agents": "node --test test/integration/agents.test.cjs test/integration/sdk.test.cjs",
     "test:agents:browser": "node --test test/integration/sdk-browser.test.cjs",
     "demo:agents": "node examples/agent-sdk/demo.cjs",
-    "bench:agents": "node benchmark/agent-sdk.cjs"
+    "bench:agents": "node benchmark/agent-sdk.cjs",
+    "review:agents": "node examples/agent-sdk/review.cjs",
+    "bench:agents:browser": "node benchmark/agent-browser.cjs",
+    "bench:agents:replay": "node benchmark/agent-replay.mjs",
+    "bench:agents:live": "node benchmark/agent-live.mjs"
   },
   "keywords": [
     "webcodecs",
@@ -173,5 +177,8 @@
     "sharp": {
       "optional": true
     }
+  },
+  "bin": {
+    "webcodecs-replay": "examples/agent-sdk/review.cjs"
   }
 }

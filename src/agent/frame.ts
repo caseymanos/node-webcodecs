@@ -17,12 +17,16 @@ export interface Target {
   readonly box?: Box;
   /** Application identity, e.g. a row ID and revision. Use an opaque, non-sensitive value. */
   readonly key?: string;
+  /** Fingerprint of the page or application context, separate from record identity. */
+  readonly scope?: string;
   readonly testId?: string;
   readonly state?: TargetState;
 }
 
 export interface Capture {
   readonly image: VideoFrame | Uint8Array;
+  /** Original full viewport. Use only for a proportional full-screen resize, without padding. */
+  readonly sourceSize?: Size;
   /** Media time in microseconds. Defaults to the VideoFrame timestamp or the local monotonic clock. */
   readonly timestamp?: number;
   readonly target?: Target;
@@ -33,10 +37,15 @@ export interface Capture {
 type FrameInput = VideoFrame | Uint8Array | Capture;
 export type ScreenInput = FrameInput | (() => FrameInput | Promise<FrameInput>);
 
-export interface FrameInfo {
-  readonly timestamp: number;
+export interface Size {
   readonly width: number;
   readonly height: number;
+}
+
+export interface FrameInfo extends Size {
+  readonly timestamp: number;
+  /** Dimensions of the original viewport before any resizing. */
+  readonly sourceSize: Size;
   readonly mimeType: 'image/png' | 'image/jpeg';
   readonly sha256: string;
   readonly byteLength: number;
@@ -76,6 +85,18 @@ export function inside(b: Box, width: number, height: number): boolean {
   return b.x >= 0 && b.y >= 0 && b.x + b.width <= width && b.y + b.height <= height;
 }
 
+function size({ width, height }: Size): Size {
+  if (![width, height].every(n => Number.isSafeInteger(n) && n > 0)) {
+    throw new RangeError('Expected positive integer viewport dimensions');
+  }
+  return Object.freeze({ width, height });
+}
+
+export function project(b: Box, from: Size, to: Size): Box {
+  const sx = to.width / from.width, sy = to.height / from.height;
+  return validBox({ x: b.x * sx, y: b.y * sy, width: b.width * sx, height: b.height * sy });
+}
+
 function normalizeTarget(t: Target): Target {
   const { key, testId, state } = t;
   if (state !== undefined && !['visible', 'missing', 'ambiguous', 'disabled', 'obscured',
@@ -83,6 +104,7 @@ function normalizeTarget(t: Target): Target {
   return Object.freeze({
     box: t.box === undefined ? undefined : validBox(t.box),
     key: key === undefined ? undefined : textField(key, 'key'),
+    ...(t.scope === undefined ? {} : { scope: textField(t.scope, 'scope') }),
     testId: testId === undefined ? undefined : textField(testId, 'testId'),
     state,
   });
@@ -111,7 +133,12 @@ function applyMasks(rgba: Buffer, width: number, height: number, boxes: readonly
 
 const BLACK = Buffer.from([0, 0, 0, 255]);
 const PNG = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
-const frames = new WeakMap<Observation, { bytes: Buffer; rgba: Buffer }>();
+interface FrameData {
+  bytes: Buffer;
+  rgba?: Buffer;
+  decoding?: Promise<Buffer>;
+}
+const frames = new WeakMap<Observation, FrameData>();
 
 // Pixel buffers are owned by live observations only. Persistent records keep compressed bytes.
 export function frameData(frame: Observation) {
@@ -129,15 +156,50 @@ export function frameInfo(frame: Observation): FrameInfo {
   return Object.freeze(info);
 }
 
-export async function capture(source: ScreenInput, redact: readonly Box[] = []): Promise<Observation> {
+async function decode(bytes: Buffer, type: FrameInfo['mimeType']): Promise<VideoFrame> {
+  const decoder = new ImageDecoder({ data: bytes, type });
+  try {
+    return (await decoder.decode()).image;
+  } finally {
+    decoder.close();
+  }
+}
+
+async function pixels(frame: VideoFrame): Promise<Buffer> {
+  try {
+    const rgba = Buffer.alloc(frame.allocationSize({ format: 'RGBA' }));
+    await frame.copyTo(rgba, { format: 'RGBA' });
+    return rgba;
+  } finally {
+    frame.close();
+  }
+}
+
+/** A loaded trace does not need pixel data until used in a new visual comparison. */
+export function framePixels(observation: Observation): Buffer | Promise<Buffer> {
+  const data = frameData(observation);
+  if (data.rgba) return data.rgba;
+  return data.decoding ??= decode(data.bytes, observation.mimeType).then(pixels);
+}
+
+function observation(info: FrameInfo, data: FrameData): Observation {
+  const result = Object.freeze({ ...info, image: () => Buffer.from(data.bytes) });
+  frames.set(result, data);
+  return result;
+}
+
+export async function capture(
+  source: ScreenInput, redact: readonly Box[] = [], maxWidth = Infinity,
+): Promise<Observation> {
   const value = typeof source === 'function' ? await source() : source;
   const input: Capture = value instanceof VideoFrame || value instanceof Uint8Array
     ? { image: value } : value;
   const { image } = input;
   const timestamp = input.timestamp ?? (image instanceof VideoFrame ? image.timestamp : timestampUs());
   if (!Number.isSafeInteger(timestamp)) throw new RangeError('Expected integer microseconds');
-  const target = input.target === undefined ? undefined : normalizeTarget(input.target);
-  const redactions = masks([...redact, ...(input.redact ?? [])]);
+  let target = input.target === undefined ? undefined : normalizeTarget(input.target);
+  const extra = masks(input.redact ?? []);
+  const original = input.sourceSize && size(input.sourceSize);
 
   let bytes: Buffer | undefined;
   let mimeType: FrameInfo['mimeType'] = 'image/png';
@@ -149,24 +211,43 @@ export async function capture(source: ScreenInput, redact: readonly Box[] = []):
     bytes = Buffer.from(image);
     if (bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255) mimeType = 'image/jpeg';
     else if (!bytes.subarray(0, 8).equals(PNG)) throw new TypeError('Expected PNG or JPEG bytes');
-    const decoder = new ImageDecoder({ data: bytes, type: mimeType });
-    try {
-      frame = (await decoder.decode()).image;
-    } finally {
-      decoder.close();
-    }
+    frame = await decode(bytes, mimeType);
   }
 
-  const width = frame.codedWidth, height = frame.codedHeight;
-  let rgba: Buffer;
+  const inputSize = { width: frame.codedWidth, height: frame.codedHeight };
+  const sourceSize = original ?? size(inputSize);
+  const width = Math.min(inputSize.width, maxWidth);
+  const height = Math.max(1, Math.round(width * inputSize.height / inputSize.width));
+  const scaled = width !== inputSize.width;
+  const outputSize = { width, height };
+  let redactions: readonly Box[], rgba: Buffer;
   try {
-    rgba = Buffer.alloc(frame.allocationSize({ format: 'RGBA' }));
-    await frame.copyTo(rgba, { format: 'RGBA' });
+    if (original && Math.abs(original.height * inputSize.width / original.width - inputSize.height) > 1) {
+      throw new RangeError('sourceSize must describe a proportional full-screen resize');
+    }
+    redactions = masks([...redact.map(b => project(b, sourceSize, inputSize)), ...extra]);
+    if (scaled && target?.box) {
+      target = normalizeTarget({ ...target, box: project(target.box, inputSize, outputSize) });
+    }
+    if (scaled && !redactions.length) {
+      // Let the native scaler work in the decoder's pixel format before expanding to RGBA.
+      rgba = await pixels(frame._scale(width, height));
+    } else {
+      rgba = await pixels(frame);
+      if (scaled) {
+        // Remove sensitive pixels before interpolation and black out the output region again.
+        applyMasks(rgba, inputSize.width, inputSize.height, redactions);
+        const sharp = require('sharp') as typeof import('sharp');
+        rgba = await sharp(rgba, { raw: { ...inputSize, channels: 4 } })
+          .resize(width, height, { fit: 'fill' }).raw().toBuffer();
+        redactions = masks(redactions.map(b => project(b, inputSize, outputSize)));
+      }
+    }
   } finally {
     frame.close();
   }
 
-  if (!bytes || redactions.length) {
+  if (!bytes || redactions.length || scaled) {
     applyMasks(rgba, width, height, redactions);
     // Compressed screenshots stay byte-identical unless the user asks for redaction.
     const sharp = require('sharp') as typeof import('sharp');
@@ -175,25 +256,33 @@ export async function capture(source: ScreenInput, redact: readonly Box[] = []):
     mimeType = 'image/png';
   }
 
-  const encoded = bytes;
-  const result: Observation = Object.freeze({
-    timestamp, width, height, mimeType, sha256: digest(encoded), byteLength: encoded.byteLength,
-    target, redactions, image: () => Buffer.from(encoded),
-  });
-  frames.set(result, { bytes: encoded, rgba });
-  return result;
+  return observation({ timestamp, width, height, sourceSize, mimeType, sha256: digest(bytes),
+    byteLength: bytes.byteLength, target, redactions }, { bytes, rgba });
 }
 
-/** Decode the stored bytes without applying the original redactions a second time. */
+/** Validate bytes without re-encoding them or applying the original redactions a second time. */
 export async function restore(info: FrameInfo, bytes: Buffer): Promise<Observation> {
   if (bytes.length !== info.byteLength || digest(bytes) !== info.sha256) {
     throw new Error('Trace image checksum mismatch');
   }
+  if (!Number.isSafeInteger(info.timestamp)) throw new TypeError('Invalid trace timestamp');
+  const sourceSize = size(info.sourceSize ?? info);
+  const target = info.target === undefined ? undefined : normalizeTarget(info.target);
+  const redactions = masks(info.redactions);
+  if (redactions.some(b => !inside(b, info.width, info.height))) throw new RangeError('Invalid redaction');
+  if (info.mimeType === 'image/png') {
+    // IHDR contains dimensions at fixed offsets. These bytes were decoded or
+    // encoded at capture and have just passed a full payload checksum.
+    if (bytes.length < 33 || !bytes.subarray(0, 8).equals(PNG) || bytes.readUInt32BE(12) !== 0x49484452 ||
+        bytes.readUInt32BE(16) !== info.width || bytes.readUInt32BE(20) !== info.height) {
+      throw new Error('Trace image dimensions or format mismatch');
+    }
+    return observation({ ...info, sourceSize, target, redactions }, { bytes });
+  }
+  // JPEG dimensions are variable-offset. Use the existing decoder as the authority.
   const decoded = await capture({ image: bytes, timestamp: info.timestamp, target: info.target });
   if (decoded.width !== info.width || decoded.height !== info.height || decoded.mimeType !== info.mimeType) {
     throw new Error('Trace image dimensions or format mismatch');
   }
-  const result = Object.freeze({ ...decoded, redactions: masks(info.redactions) });
-  frames.set(result, frameData(decoded));
-  return result;
+  return observation({ ...info, sourceSize, target, redactions }, frameData(decoded));
 }

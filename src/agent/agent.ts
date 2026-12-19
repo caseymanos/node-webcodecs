@@ -1,14 +1,16 @@
 import { AudioData } from '../AudioData';
 import { VideoFrame } from '../VideoFrame';
 import { AudioSlice, AudioWindow, LatestFrameQueue } from '../agent-media';
-import { Box, capture, isObservation, masks, Observation, ScreenInput, validBox } from './frame';
+import { Box, capture, isObservation, masks, Observation, project, ScreenInput, validBox } from './frame';
 import { generate, Regression } from './regression';
 import { Action, ActionInput, Replay, StorageOptions, TraceStore } from './trace';
 import { ClickCheck, ClickRequest, verify } from './verify';
 
 export interface AgentOptions extends StorageOptions {
-  /** Fixed redactions applied to every input before model use and recording. */
+  /** Fixed redactions in original viewport pixels, applied before resizing. */
   readonly redact?: readonly Box[];
+  /** Downscale model inputs to this maximum width while preserving the original viewport. */
+  readonly maxWidth?: number;
 }
 
 export interface StreamOptions {
@@ -18,6 +20,8 @@ export interface StreamOptions {
   readonly signal?: AbortSignal;
   /** Defaults to 250 ms of preceding PCM. No audio is written to the trace. */
   readonly audioWindowUs?: number;
+  /** Every incoming audio chunk, even when video is being replaced. Awaited in input order. */
+  readonly onAudio?: (audio: AudioSlice) => void | Promise<void>;
   readonly onFrame?: (observation: Observation, audio: readonly AudioSlice[]) => void | Promise<void>;
 }
 
@@ -33,8 +37,8 @@ export interface StreamResult {
 type Media = VideoFrame | AudioData;
 
 async function consume(
-  stream: AsyncIterable<Media>, redact: readonly Box[],
-  { mode = 'latest', fps = 4, signal, audioWindowUs = 250000, onFrame }: StreamOptions,
+  stream: AsyncIterable<Media>, redact: readonly Box[], maxWidth: number,
+  { mode = 'latest', fps = 4, signal, audioWindowUs = 250000, onAudio, onFrame }: StreamOptions,
 ): Promise<StreamResult> {
   if (mode !== 'all' && mode !== 'latest') throw new TypeError('Invalid stream mode');
   if (!Number.isSafeInteger(audioWindowUs) || audioWindowUs < 0) throw new RangeError('Invalid audio window');
@@ -56,7 +60,7 @@ async function consume(
       signal?.throwIfAborted();
       const t = frame.timestamp;
       const preceding = audio.read(t - audioWindowUs, t);
-      const observation = await capture(frame, redact);
+      const observation = await capture(frame, redact, maxWidth);
       signal?.throwIfAborted();
       await onFrame?.(observation, preceding);
       last = observation;
@@ -93,8 +97,9 @@ async function consume(
       try {
         if (failure) throw failure.reason;
         if (media instanceof AudioData) {
-          audio.push(media);
+          const chunk = audio.push(media, !!onAudio);
           audioChunks++;
+          if (onAudio) await onAudio(chunk!);
         } else if (queue) {
           queue.submit(media);
         } else {
@@ -131,10 +136,15 @@ async function consume(
 export class Agent {
   private readonly trace: TraceStore;
   private readonly redact: readonly Box[];
+  private readonly maxWidth: number;
 
   constructor(options: AgentOptions = {}) {
     this.trace = new TraceStore(options);
     this.redact = masks(options.redact ?? []);
+    this.maxWidth = options.maxWidth ?? Infinity;
+    if (this.maxWidth !== Infinity && (!Number.isSafeInteger(this.maxWidth) || this.maxWidth < 1)) {
+      throw new RangeError('maxWidth must be a positive integer');
+    }
   }
 
   /** Single inputs are borrowed. Each item yielded by a stream transfers ownership. */
@@ -142,16 +152,16 @@ export class Agent {
   observe(source: AsyncIterable<Media>, options?: StreamOptions): Promise<StreamResult>;
   observe(source: ScreenInput | AsyncIterable<Media>, options: StreamOptions = {}) {
     if (source && typeof source === 'object' && Symbol.asyncIterator in source) {
-      return consume(source, this.redact, options);
+      return consume(source, this.redact, this.maxWidth, options);
     }
-    return capture(source, this.redact);
+    return capture(source, this.redact, this.maxWidth);
   }
 
   private checkMasks(observation?: Observation) {
     if (!observation) return;
-    for (const mask of this.redact) {
-      if (!observation.redactions.some(b => b.x === mask.x && b.y === mask.y &&
-          b.width === mask.width && b.height === mask.height)) {
+    for (const mask of masks(this.redact.map(b => project(b, observation.sourceSize, observation)))) {
+      if (!observation.redactions.some(b => b.x <= mask.x && b.y <= mask.y &&
+          b.x + b.width >= mask.x + mask.width && b.y + b.height >= mask.y + mask.height)) {
         throw new Error('Observation does not have the required redactions');
       }
     }
@@ -175,8 +185,12 @@ export class Agent {
   }
 
   /** Load and verify the recorded images. Does not repeat any application actions. */
-  replay(action: string | Action): Promise<Replay> {
-    return this.trace.replay(action);
+  async replay(action: string | Action): Promise<Replay> {
+    const replay = await this.trace.replay(action);
+    this.checkMasks(replay.planned);
+    this.checkMasks(replay.current);
+    this.checkMasks(replay.after);
+    return replay;
   }
 
   /** Discover recorded actions in media time order without loading the images. */

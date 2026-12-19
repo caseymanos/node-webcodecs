@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { link, mkdir, open, readFile, readdir, unlink } from 'node:fs/promises';
+import { link, mkdir, open, readFile, readdir, stat, unlink } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import {
   digest, frameData, FrameInfo, frameInfo, Observation, restore, textField,
@@ -9,10 +9,13 @@ import { Regression, validateRegression } from './regression';
 import { renderReplay } from './viewer';
 
 export type Outcome = 'succeeded' | 'failed' | 'skipped' | 'unknown';
+/** Explicitly opted-in fields, e.g. a run ID, proposed operation or measured model latency. */
+export type ActionMetadata = Readonly<Record<string, string | number | boolean | null>>;
 
 export type ActionInput = {
   readonly id: string;
   readonly label?: string;
+  readonly metadata?: ActionMetadata;
   /** An application-supplied outcome. A visual match does not imply success. */
   readonly outcome?: Outcome;
   readonly after?: Observation;
@@ -25,6 +28,7 @@ export type ActionInput = {
 export interface Action {
   readonly id: string;
   readonly label?: string;
+  readonly metadata?: ActionMetadata;
   readonly outcome: Outcome;
   readonly planned: FrameInfo;
   readonly current?: FrameInfo;
@@ -46,6 +50,24 @@ interface RecordData {
   readonly action: Action;
   readonly images: Map<string, Buffer>;
   readonly size: number;
+}
+
+function metadata(fields?: ActionMetadata): ActionMetadata | undefined {
+  if (fields === undefined) return undefined;
+  if (!fields || typeof fields !== 'object' || Array.isArray(fields) ||
+      ![null, Object.prototype].includes(Object.getPrototypeOf(fields))) {
+    throw new TypeError('Expected a plain metadata object');
+  }
+  const entries = Object.entries(fields);
+  if (entries.length > 32) throw new RangeError('Expected at most 32 metadata fields');
+  for (const [key, value] of entries) {
+    textField(key, 'metadata key', 64);
+    if (value !== null && typeof value !== 'boolean' &&
+        !(typeof value === 'string' && value.length <= 1024) && !Number.isFinite(value)) {
+      throw new TypeError('Expected short strings, finite numbers, booleans or null in metadata');
+    }
+  }
+  return Object.freeze(Object.fromEntries(entries));
 }
 
 function prepare(input: ActionInput): RecordData {
@@ -74,7 +96,7 @@ function prepare(input: ActionInput): RecordData {
   const action: Action = Object.freeze({
     id: textField(input.id, 'id'),
     label: input.label === undefined ? undefined : textField(input.label, 'label', 1024),
-    outcome, planned: frameInfo(planned), current: current && frameInfo(current),
+    metadata: metadata(input.metadata), outcome, planned: frameInfo(planned), current: current && frameInfo(current),
     decision, after: after && frameInfo(after),
     regression: input.regression === undefined ? undefined : validateRegression(input.regression, !!check),
   });
@@ -88,6 +110,16 @@ function code(error: unknown): string | undefined {
 // Publish only complete files. A hard link makes competing writers fail on duplicate IDs
 // without exposing a partial record or replacing another writer's action.
 async function publish(path: string, data: Buffer, expectedDigest?: string) {
+  // An unchanged screen can appear in hundreds of actions. Check the durable
+  // copy first, retaining the link-time check for racing writers.
+  if (expectedDigest) {
+    try {
+      if (digest(await readFile(path)) !== expectedDigest) throw new Error('Trace image checksum mismatch');
+      return;
+    } catch (error) {
+      if (code(error) !== 'ENOENT') throw error;
+    }
+  }
   const tmp = path + '.' + randomUUID() + '.tmp';
   const file = await open(tmp, 'wx', 0o600);
   try {
@@ -141,6 +173,7 @@ export class TraceStore {
   private readonly maxBytes: number;
   private readonly maxActions: number;
   private readonly memory = new Map<string, RecordData>();
+  private ready?: Promise<unknown>;
   private size = 0;
 
   constructor({ directory, maxBytes = 64 * 1024 * 1024, maxActions = 256 }: StorageOptions) {
@@ -158,12 +191,23 @@ export class TraceStore {
     if (size > this.maxBytes) throw new RangeError('Action exceeds maxBytes');
     if (this.directory) {
       const dir = this.directory;
-      await mkdir(join(dir, 'frames'), { recursive: true, mode: 0o700 });
-      await mkdir(join(dir, 'actions'), { recursive: true, mode: 0o700 });
+      this.ready ??= Promise.all(['frames', 'actions'].map(name =>
+        mkdir(join(dir, name), { recursive: true, mode: 0o700 }))).catch(error => {
+        this.ready = undefined;
+        throw error;
+      });
+      await this.ready;
+      const path = join(dir, 'actions', digest(action.id) + '.json');
+      try {
+        await stat(path);
+        throw new Error('Duplicate action ID');
+      } catch (error) {
+        if (code(error) !== 'ENOENT') throw error;
+      }
       await Promise.all([...images].map(([hash, bytes]) =>
         publish(join(dir, 'frames', hash), bytes, hash)));
       const envelope = { version: 1, action, sha256: digest(JSON.stringify(action)) };
-      await publish(join(dir, 'actions', digest(action.id) + '.json'), Buffer.from(JSON.stringify(envelope)));
+      await publish(path, Buffer.from(JSON.stringify(envelope)));
     } else {
       if (this.memory.has(action.id)) throw new Error('Duplicate action ID');
       while (this.size + size > this.maxBytes || this.memory.size >= this.maxActions) {
@@ -188,8 +232,9 @@ export class TraceStore {
         if (code(error) === 'ENOENT') return [];
         throw error;
       }
-      for (const name of files) {
-        if (/^[a-f0-9]{64}\.json$/.test(name)) results.push(await readAction(dir, name));
+      const names = files.filter(name => /^[a-f0-9]{64}\.json$/.test(name));
+      for (let i = 0; i < names.length; i += 16) {
+        results.push(...await Promise.all(names.slice(i, i + 16).map(name => readAction(dir, name))));
       }
     } else {
       for (const { action } of this.memory.values()) results.push(action);
@@ -212,13 +257,21 @@ export class TraceStore {
     }
     if (!action) throw new Error('Unknown or evicted action: ' + id);
 
+    const pending = new Map<string, Promise<Buffer>>();
     const read = async (frame: FrameInfo) => {
-      if (!/^[a-f0-9]{64}$/.test(frame.sha256)) throw new Error('Invalid frame reference');
-      const bytes = dir ? await readFile(join(dir, 'frames', frame.sha256)) : record!.images.get(frame.sha256)!;
-      return restore(frame, bytes);
+      const hash = frame.sha256;
+      if (!/^[a-f0-9]{64}$/.test(hash)) throw new Error('Invalid frame reference');
+      let data = pending.get(hash);
+      if (!data) {
+        data = dir ? readFile(join(dir, 'frames', hash)) : Promise.resolve(record!.images.get(hash)!);
+        pending.set(hash, data);
+      }
+      return restore(frame, await data);
     };
+    const original = read(action.planned);
     const [planned, current, after] = await Promise.all([
-      read(action.planned), action.current && read(action.current), action.after && read(action.after),
+      original, action.decision?.reason === 'same-observation' ? original : action.current && read(action.current),
+      action.after && read(action.after),
     ]);
     return Object.freeze({
       action, planned, current, after,

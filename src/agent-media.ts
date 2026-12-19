@@ -262,8 +262,10 @@ export class AudioWindow {
 
   get bytes() { return this.size; }
 
-  /** Copy immediately so the caller may release the decoded AudioData. */
-  push(audio: AudioData) {
+  /** Copy immediately. Optionally return an independent slice for a live audio consumer. */
+  push(audio: AudioData): void;
+  push(audio: AudioData, copy: boolean): AudioSlice | undefined;
+  push(audio: AudioData, copy = false): AudioSlice | undefined {
     if (!audio.format) throw new Error('Audio closed');
     const { timestamp, sampleRate, numberOfChannels: channels, numberOfFrames } = audio;
     checkTime(timestamp, this.last);
@@ -277,6 +279,7 @@ export class AudioWindow {
     this.chunks.push({ timestamp, sampleRate, channels, samples });
     this.last = timestamp;
     this.size += samples.byteLength;
+    return copy ? { timestamp, sampleRate, channels, samples: samples.slice() } : undefined;
   }
 
   /** Copies the available samples in [startUs, endUs). Missing time remains a gap. */
