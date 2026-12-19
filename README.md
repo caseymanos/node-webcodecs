@@ -329,6 +329,31 @@ for await (const sample of sink.samples()) {
 
 The native transformer scales square-pixel samples, supports integer crop rectangles and center-crops with `fit: 'cover'`. For example, `await sample.transform({ width: 224, height: 224, fit: 'cover' })` creates a square input for a vision model. Close the returned sample when finished. Rotation, flipping and letterboxing require another transformer or canvas.
 
+## Agent SDK
+
+Use `node-webcodecs/agents` to preserve the image an agent acted on, check a target before a click, inspect a failure offline and turn it into a regression test. The SDK never clicks or calls a model. The optional Playwright adapter works with an existing page.
+
+```js
+import { createAgent } from 'node-webcodecs/agents';
+import { playwrightScreen } from 'node-webcodecs/agents/playwright';
+
+const agent = createAgent({ directory: './run-01' });
+const screen = playwrightScreen(page, { testId: 'save', keyAttribute: 'data-record' });
+const planned = await agent.observe(screen);
+// Give planned.image() to your planner. Keep this observation with its response.
+const check = await agent.verifyBeforeClick({ planned, current: screen });
+if (check.status !== 'match') {
+  const event = await agent.remember({ id: 'save-1', check, outcome: 'skipped' });
+  const replay = await agent.replay(event);
+  console.log(replay.action.decision);
+  // After independently confirming that a different record replaced the target,
+  // save this string as a .test.cjs file and run it with node --test.
+  const source = await agent.generateRegressionTest(event, { kind: 'guard', expected: 'changed' });
+}
+```
+
+A match can miss a stale target. Recheck application identity, permissions and preconditions at execution. Treat saved images, HTML and test fixtures as sensitive. For a local Chromium example that detects a record swap and reproduces a wrong-save bug, run `npx playwright install chromium` and `npm run demo:agents` from a built checkout.
+
 ## Screen memory and replay
 
 Install `mediabunny` for file input and `sharp` for screen encoding. Both are optional peers. The example was tested with Mediabunny 1.66.7 and Sharp 0.34.5. Use a redacted recording and a new output directory. It writes images and a manifest with action IDs, timestamps and SHA-256 hashes.

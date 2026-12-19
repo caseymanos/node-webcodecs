@@ -26,7 +26,10 @@
     "docs:generate": "typedoc",
     "docs:dev": "cd docs && mintlify dev",
     "docs:build": "npm run docs:generate && cd docs && mintlify build",
-    "test:agents": "node --test test/integration/agents.test.cjs"
+    "test:agents": "node --test test/integration/agents.test.cjs test/integration/sdk.test.cjs",
+    "test:agents:browser": "node --test test/integration/sdk-browser.test.cjs",
+    "demo:agents": "node examples/agent-sdk/demo.cjs",
+    "bench:agents": "node benchmark/agent-sdk.cjs"
   },
   "keywords": [
     "webcodecs",
@@ -149,14 +152,22 @@
     "./agents": {
       "types": "./dist/agents.d.ts",
       "default": "./dist/agents.js"
+    },
+    "./agents/playwright": {
+      "types": "./dist/agent/playwright.d.ts",
+      "default": "./dist/agent/playwright.js"
     }
   },
   "peerDependencies": {
     "mediabunny": ">=1.0.0",
+    "playwright": ">=1.49.0",
     "sharp": ">=0.33.0"
   },
   "peerDependenciesMeta": {
     "mediabunny": {
+      "optional": true
+    },
+    "playwright": {
       "optional": true
     },
     "sharp": {

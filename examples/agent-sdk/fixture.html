@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Outbox · Draft review</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  * { box-sizing: border-box }
+  body { margin: 0; background: #f3f5fb; color: #1e2643; font: 17px/1.45 system-ui, sans-serif }
+  header, footer { display: flex; justify-content: space-between; align-items: center }
+  header { border-bottom: 1px solid #d6dce9; padding: 18px 28px; font-size: 16px }
+  header b { font-size: 19px }
+  header b:before { content: '◩'; color: #514ee4; padding-right: 9px }
+  article { margin: 22px 28px; padding: 24px; border: 1px solid #d6dce9; background: white; border-radius: 14px }
+  small { display: block; color: #5c6384; font-size: 13px; font-weight: 600; letter-spacing: .1em }
+  h1 { font-size: 25px; letter-spacing: -.02em; margin: 8px 0 }
+  p { margin: 0 0 20px; color: #485370 }
+  footer { border-top: 1px solid #ebedf4; padding-top: 18px }
+  button { font: 600 16px system-ui; background: #4541d1; color: white; border: 0; border-radius: 8px; padding: 12px 20px; cursor: pointer }
+  button:disabled { opacity: .45 }
+  output { color: #626883; font-weight: 500 }
+  output[data-result="wrong"] { color: #aa3429 }
+  output[data-result="ok"] { color: #14604d }
+</style>
+</head>
+<body>
+<header><b>Outbox</b><span>Editorial queue</span></header>
+<article>
+  <small>DRAFT A &nbsp; / &nbsp; NOTES</small>
+  <h1>Friday release notes</h1>
+  <p>Invite teammates to your workspace in one step.</p>
+  <footer>
+    <output data-testid="status">Unsaved changes</output>
+    <button type="button" data-testid="save" data-record="draft-a-v1">Save draft</button>
+  </footer>
+</article>
+<script>
+  // A deterministic local bug. The broken build binds a stale record at submit time.
+  const fixed = /*FIXED*/false;
+  const button = document.querySelector('button');
+  const statusLine = document.querySelector('output');
+  button.onclick = () => {
+    const saved = fixed ? button.dataset.record : 'draft-b-v1';
+    const correct = saved === 'draft-a-v1';
+    statusLine.dataset.result = correct ? 'ok' : 'wrong';
+    statusLine.textContent = correct ? 'Saved draft A' : 'Saved draft B';
+  };
+</script>
+</body>
+</html>

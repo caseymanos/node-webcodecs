@@ -49,3 +49,9 @@ jobs:
 
       - name: Run integration tests
         run: npm run test:integration
+
+      - name: Exercise the optional agent SDK in Chromium
+        if: matrix.node == 22 && runner.os == 'Linux'
+        run: |
+          npx playwright install --with-deps --only-shell chromium
+          npm run test:agents:browser

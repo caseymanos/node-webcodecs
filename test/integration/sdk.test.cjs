@@ -1,0 +1,402 @@
+'use strict';
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
+const { execFile } = require('node:child_process');
+const { mkdtemp, readFile, readdir, rm, stat, writeFile } = require('node:fs/promises');
+const { join } = require('node:path');
+const { tmpdir } = require('node:os');
+const { promisify } = require('node:util');
+const sharp = require('sharp');
+const { AudioData, VideoFrame } = require('node-webcodecs');
+const { createAgent, Agent } = require('node-webcodecs/agents');
+
+const box = { x: 4, y: 12, width: 20, height: 10 };
+const target = { box, testId: 'save', state: 'visible', key: 'row-a' };
+const sha = b => createHash('sha256').update(b).digest('hex');
+const window = (x, y, width, height) => ({ x, y, width, height });
+const raw = { width: 160, height: 64, channels: 4 };
+const image = async (rect = null, rgba = [0, 0, 0, 255], format = 'png') => {
+  const pixels = Buffer.alloc(raw.width * raw.height * raw.channels, 255);
+  if (rect) {
+    for (let y = rect.y; y < rect.y + rect.height; y++) {
+      const offset = (y * raw.width + rect.x) * 4;
+      pixels.fill(Buffer.from(rgba), offset, offset + rect.width * 4);
+    }
+  }
+  return sharp(pixels, { raw })[format]().toBuffer();
+};
+async function temp(t) {
+  const directory = await mkdtemp(join(tmpdir(), 'webcodecs-trace-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  return directory;
+}
+function video(timestamp) {
+  return new VideoFrame(Buffer.alloc(raw.width * raw.height * 4, 255), {
+    format: 'RGBA', codedWidth: raw.width, codedHeight: raw.height, timestamp,
+  });
+}
+function pcm(timestamp) {
+  return new AudioData({ timestamp, sampleRate: 8000, numberOfChannels: 2, numberOfFrames: 4,
+    format: 'f32-planar', data: new Float32Array([1, 2, 3, 4, 5, 6, 7, 8]) });
+}
+async function* stream(...items) { yield* items; }
+
+test('the SDK is available in ESM and CommonJS alongside the existing queue and memory', async () => {
+  const esm = await import('node-webcodecs/agents');
+  assert.equal(esm.createAgent, createAgent);
+  assert.ok(esm.createAgent() instanceof Agent);
+  assert.equal(typeof esm.LatestFrameQueue, 'function');
+  assert.equal(typeof esm.ScreenMemory, 'function');
+  assert.equal(typeof (await import('node-webcodecs/agents/playwright')).playwrightScreen, 'function');
+});
+
+test('observe pins exact PNG and JPEG bytes, target and capture timestamp', async () => {
+  for (const format of ['png', 'jpeg']) {
+    const agent = createAgent();
+    const bytes = await image(null, null, format);
+    const expected = Buffer.from(bytes);
+    const changeable = { ...target, box: { ...box } };
+    const observing = agent.observe({ image: bytes, target: changeable, timestamp: 0 });
+    bytes.fill(0);
+    changeable.key = 'b';
+    changeable.box.x = 0;
+    const frame = await observing;
+    frame.image().fill(1);
+    assert.deepEqual(frame.image(), expected);
+    assert.equal(frame.sha256, sha(expected));
+    assert.equal(frame.mimeType, 'image/' + format);
+    assert.equal(frame.timestamp, 0);
+    assert.deepEqual(frame.target, target);
+    assert.throws(() => { frame.target.box.x = 42; }, TypeError);
+    assert.equal((await agent.actions()).length, 0);
+    await agent.remember({ id: format, planned: frame });
+    const loaded = await agent.replay(format);
+    assert.deepEqual(loaded.planned.image(), expected);
+    assert.equal(loaded.action.outcome, 'unknown');
+    assert.equal(loaded.current, undefined);
+  }
+});
+
+test('a single VideoFrame is borrowed and may be closed immediately', async () => {
+  const agent = createAgent();
+  const frame = video(125);
+  const observing = agent.observe(frame);
+  assert.equal(frame.codedWidth, 160);
+  frame.close();
+  const result = await observing;
+  assert.equal(result.timestamp, 125);
+  assert.equal(result.mimeType, 'image/png');
+  assert.deepEqual(await sharp(result.image()).raw().toBuffer(), Buffer.alloc(160 * 64 * 4, 255));
+  await assert.rejects(agent.observe(frame));
+});
+
+test('verify distinguishes target, neighboring, distant and alpha-only changes', async () => {
+  const agent = createAgent();
+  const planned = await agent.observe({ image: await image(), timestamp: 1, target: { box } });
+  const compare = (image, extra) => agent.verifyBeforeClick({ planned, current: { image, timestamp: 2 }, ...extra });
+  const same = await compare(await image());
+  assert.equal(same.status, 'match');
+  assert.equal(same.targetDiff, 0);
+  assert.equal(same.gapUs, 1);
+  assert.equal((await compare(await image(window(130, 24, 20, 20)))).status, 'match');
+  const near = await image(window(26, 12, 12, 8));
+  const review = await compare(near);
+  assert.equal(review.status, 'review');
+  assert.equal(review.reason, 'context');
+  assert.equal(review.targetDiff, 0);
+  assert.ok(review.contextDiff > .005);
+  assert.equal((await compare(near, { reviewContext: false })).status, 'match');
+  const one = await image(window(4, 12, 1, 1));
+  const result = await compare(one);
+  assert.equal(result.status, 'changed');
+  assert.equal(result.reason, 'pixels');
+  assert.equal(result.targetDiff, 1 / 200);
+  assert.equal((await compare(one, { threshold: .01 })).status, 'match');
+  assert.equal((await compare(await image(box, [255, 255, 255, 48]))).status, 'changed');
+});
+
+test('identical pixels still require matching identity, location, availability and freshness', async () => {
+  const agent = createAgent();
+  const png = await image();
+  const planned = await agent.observe({ image: png, timestamp: 100, target });
+  let calls = 0;
+  const compare = (change, extra) => agent.verifyBeforeClick({ planned, current: async () => {
+    calls++;
+    return { image: png, timestamp: 110, target: { ...target, ...change } };
+  }, ...extra });
+  for (const [delta, expected, why] of [
+    [{}, 'match', 'unchanged'], [{ key: 'b' }, 'changed', 'identity'],
+    [{ testId: 'pay' }, 'changed', 'identity'], [{ key: undefined }, 'review', 'identity-unavailable'],
+    [{ state: 'disabled' }, 'review', 'unavailable'], [{ state: 'missing' }, 'review', 'unavailable'],
+    [{ box: { ...box, x: 5 } }, 'changed', 'moved'],
+  ]) {
+    const result = await compare(delta);
+    assert.equal(result.targetDiff, 0);
+    assert.equal(result.status, expected);
+    assert.equal(result.reason, why);
+  }
+  assert.equal((await compare({}, { maxGapUs: 9 })).reason, 'too-old');
+  assert.equal((await compare({}, { maxGapUs: 10 })).status, 'match');
+  assert.equal(calls, 9);
+  assert.equal((await agent.verifyBeforeClick({ planned, current: planned })).reason, 'same-observation');
+  const other = await sharp(png).resize(320, 128).png().toBuffer();
+  assert.equal((await agent.verifyBeforeClick({ planned, current: other })).reason, 'viewport');
+  await assert.rejects(agent.verifyBeforeClick({ planned, current: { image: png, timestamp: 99 } }), /order/);
+});
+
+test('redactions round outward, black out the model input, persist and block verification', async t => {
+  const directory = await temp(t);
+  const rect = window(4.9, 12.1, 1.8, .2);
+  const agent = createAgent({ directory, redact: [rect] });
+  const png = await image();
+  const planned = await agent.observe({ image: png, timestamp: 0, target });
+  const current = await agent.observe({ image: png, timestamp: 1, target });
+  assert.notEqual(planned.sha256, sha(png));
+  assert.deepEqual(planned.redactions, [window(4, 12, 3, 1)]);
+  const pixels = await sharp(planned.image()).raw().toBuffer();
+  for (const x of [3, 4, 5, 6, 7]) {
+    const i = (12 * raw.width + x) * 4;
+    assert.deepEqual([...pixels.subarray(i, i + 4)], x >= 4 && x <= 6 ? [0, 0, 0, 255] : [255, 255, 255, 255]);
+  }
+  const check = await agent.verifyBeforeClick({ planned, current });
+  assert.equal(check.reason, 'masked');
+  const event = await agent.remember({ id: 'redactions', check, outcome: 'skipped' });
+  assert.deepEqual(await readdir(join(directory, 'frames')), [planned.sha256]);
+  const replay = await createAgent({ directory }).replay(event);
+  assert.deepEqual(replay.current.image(), planned.image());
+  assert.deepEqual(replay.planned.redactions, planned.redactions);
+  assert.ok(!replay.toHTML().includes(png.toString('base64')));
+  const unmasked = await createAgent().observe(png);
+  await assert.rejects(agent.remember({ id: 'bad', check, after: unmasked }), /redaction/);
+  await assert.rejects(agent.verifyBeforeClick({ planned, current: unmasked }), /redaction/);
+  await assert.rejects(agent.observe({ image: png, redact: [window(-1, 0, 1, 1)] }), /outside/);
+});
+
+test('invalid boxes, metadata, options and fabricated observations fail explicitly', async () => {
+  const agent = createAgent();
+  const png = await image();
+  const planned = await agent.observe(png);
+  for (const bad of [{ width: 0 }, { x: -1 }, { y: NaN }, { height: 10000 }]) {
+    await assert.rejects(agent.verifyBeforeClick({ planned, current: png, box: { ...box, ...bad } }), RangeError);
+  }
+  await assert.rejects(agent.verifyBeforeClick({ planned, current: png }), /box/);
+  for (const extra of [{ threshold: 0 }, { threshold: 1.5 }, { maxGapUs: -1 }, { reviewContext: 'yes' }]) {
+    await assert.rejects(agent.verifyBeforeClick({ planned, current: png, box, ...extra }));
+  }
+  await assert.rejects(agent.observe({ image: png, timestamp: 1.5 }), /microseconds/);
+  await assert.rejects(agent.observe(Buffer.from('not an image')), /PNG/);
+  await assert.rejects(agent.remember({ id: 'x', planned: { ...planned } }), /observation/);
+  await assert.rejects(agent.remember({ id: 'x', check: { planned } }), /verifyBeforeClick/);
+  await assert.rejects(agent.remember({ id: '', planned }), /nonempty/);
+  await assert.rejects(agent.remember({ id: 'x', planned, outcome: 'success' }), /outcome/);
+  await assert.rejects(agent.remember({ id: 'x', planned, after: await agent.observe({ image: png, timestamp: 0 }) }), /precedes/);
+  assert.throws(() => createAgent({ maxActions: -1 }), RangeError);
+});
+
+test('memory bounds, duplicate IDs and exact replay survive history eviction', async () => {
+  const png = await image();
+  const agent = createAgent({ maxBytes: png.length * 2, maxActions: 2 });
+  const a = await agent.observe({ image: png, timestamp: 2 });
+  const b = await agent.observe({ image: png, timestamp: 1 });
+  const first = await agent.remember({ id: 'first', planned: a, after: a });
+  await assert.rejects(agent.remember({ id: 'first', planned: b }), /Duplicate/);
+  await agent.remember({ id: 'second', planned: b });
+  assert.deepEqual((await agent.actions()).map(a => a.id), ['second', 'first']);
+  const replay = await agent.replay(first);
+  await agent.remember({ id: 'third', planned: b });
+  await assert.rejects(agent.replay('first'), /evicted/);
+  assert.deepEqual(replay.planned.image(), png);
+  await assert.rejects(createAgent({ maxBytes: 1 }).remember({ id: 'big', planned: a }), /maxBytes/);
+  const tight = createAgent({ maxBytes: png.length });
+  await tight.remember({ id: 'one', planned: b, after: b });
+  await tight.remember({ id: 'two', planned: a });
+  assert.deepEqual((await tight.actions()).map(a => a.id), ['two']);
+});
+
+test('multiple writers publish exactly one complete action and share blobs across restarts', async t => {
+  const directory = await temp(t);
+  const a = createAgent({ directory }), b = createAgent({ directory });
+  assert.deepEqual(await a.actions(), []);
+  const id = '../../not-a-path';
+  const png = await image();
+  const planned = await a.observe({ image: png, timestamp: 1, target });
+  const after = await a.observe({ image: await image(box), timestamp: 2 });
+  const input = { id, planned, after, label: '</pre><script>alert(1)</script>' };
+  const writes = await Promise.allSettled([a.remember(input), b.remember(input)]);
+  assert.equal(writes.filter(r => r.status === 'fulfilled').length, 1);
+  assert.match(writes.find(r => r.status === 'rejected').reason.message, /Duplicate/);
+  await Promise.all(Array.from({ length: 6 }, (_, i) => a.remember({ ...input, id: String(i) })));
+  const archive = createAgent({ directory });
+  assert.equal((await archive.actions()).length, 7);
+  assert.equal((await readdir(join(directory, 'frames'))).length, 2);
+  assert.equal((await readdir(join(directory, 'actions'))).length, 7);
+  const replay = await archive.replay(id);
+  assert.equal(replay.action.id, id);
+  assert.equal(replay.action.planned.target.key, target.key);
+  assert.ok(Object.isFrozen(replay.action.planned.target));
+  assert.deepEqual(replay.after.image(), after.image());
+  const html = replay.toHTML();
+  assert.ok(!html.includes('<script>'));
+  assert.ok(html.includes('&lt;script&gt;'));
+  assert.ok(html.includes('data:image/png;base64,' + png.toString('base64')));
+  if (process.platform !== 'win32') {
+    assert.equal((await stat(join(directory, 'frames', planned.sha256))).mode & 0o077, 0);
+    assert.equal((await stat(join(directory, 'actions', sha(id) + '.json'))).mode & 0o077, 0);
+  }
+});
+
+test('replay detects corrupted image and action files and rejects mismatched IDs', async t => {
+  const directory = await temp(t);
+  const agent = createAgent({ directory });
+  const planned = await agent.observe(await image());
+  await agent.remember({ id: 'a', planned });
+  const file = join(directory, 'actions', sha('a') + '.json');
+  const record = JSON.parse(await readFile(file, 'utf8'));
+  const blob = join(directory, 'frames', planned.sha256);
+  const broken = planned.image();
+  broken[broken.length - 1] ^= 1;
+  await writeFile(blob, broken);
+  await assert.rejects(agent.replay('a'), /checksum/);
+  await assert.rejects(agent.remember({ id: 'b', planned }), /checksum/);
+  await writeFile(blob, planned.image());
+  await writeFile(join(directory, 'actions', sha('b') + '.json'), JSON.stringify(record));
+  await assert.rejects(agent.replay('b'), /checksum/);
+  record.action.outcome = 'failed';
+  await writeFile(file, JSON.stringify(record));
+  await assert.rejects(agent.replay('a'), /checksum/);
+  await assert.rejects(agent.actions(), /checksum/);
+});
+
+test('generated offline tests reproduce the guard, including a counterfactual failure', async () => {
+  const agent = createAgent();
+  const planned = await agent.observe({ image: await image(), target });
+  const check = await agent.verifyBeforeClick({ planned, current: { image: await image(), target: { ...target, key: 'other' } } });
+  const action = await agent.remember({ id: 'stable-label', label: 'try "quotes"\n$\\ and /',
+    check, outcome: 'skipped', regression: { kind: 'guard', expected: 'changed' } });
+  const { NODE_TEST_CONTEXT, ...env } = process.env;
+  const exec = (file, args) => promisify(execFile)(file, args, { env });
+  const source = await agent.generateRegressionTest(action);
+  assert.equal((await agent.generateRegressionTest(action.id)), source);
+  assert.match((await exec(process.execPath, ['-e', source])).stdout, /# pass 1/);
+  const bad = await agent.generateRegressionTest(action, { kind: 'guard', expected: 'match' });
+  await assert.rejects(exec(process.execPath, ['-e', bad]), e => /# fail 1/.test(e.stdout));
+  const reused = await agent.remember({ id: 'reused', check: await agent.verifyBeforeClick({ planned, current: planned }) });
+  const same = await agent.generateRegressionTest(reused, { kind: 'guard', expected: 'review' });
+  assert.match((await exec(process.execPath, ['-e', same])).stdout, /# pass 1/);
+});
+
+test('regression generation requires an independent oracle and emits only declared steps', async () => {
+  const agent = createAgent();
+  const planned = await agent.observe({ image: await image(), target });
+  const action = await agent.remember({ id: 'failure', planned, outcome: 'failed' });
+  await assert.rejects(agent.generateRegressionTest(action), /independent/);
+  await assert.rejects(agent.generateRegressionTest(action, { kind: 'guard', expected: 'changed' }), /click check/);
+  const desired = { kind: 'playwright', path: '/fixture', setup: ['edit'],
+    expect: { testId: 'status', text: 'a"b\nc' } };
+  const source = await agent.generateRegressionTest(action, desired);
+  assert.ok(source.includes(JSON.stringify(desired.expect.text)));
+  assert.ok(source.includes('["edit","save"]'));
+  assert.ok(!source.includes(planned.image().toString('base64')));
+  for (const path of ['https://example.com', '//outside', '/\\host', '/\n/host']) {
+    await assert.rejects(agent.generateRegressionTest(action, { ...desired, path }), /relative/);
+  }
+  await assert.rejects(agent.generateRegressionTest(action, { ...desired, expect: {} }), /expected text/);
+});
+
+test('all mode takes ownership, applies backpressure and aligns stereo PCM to the preceding window', async () => {
+  const agent = createAgent();
+  const media = [pcm(0), video(375), pcm(500), video(750)];
+  let n = 0;
+  const frames = [];
+  const result = await agent.observe(stream(...media), { mode: 'all', audioWindowUs: 250,
+    async onFrame(frame, audio) {
+      assert.equal(n++, 0);
+      await Promise.resolve();
+      frames.push([frame.timestamp, audio.map(s => [s.timestamp, s.channels, ...s.samples])]);
+      await agent.remember({ id: String(frame.timestamp), planned: frame });
+      n--;
+    },
+  });
+  assert.deepEqual(frames, [[375, [[125, 2, 2, 6, 3, 7]]], [750, [[500, 2, 1, 5, 2, 6]]]]);
+  assert.equal(result.last.timestamp, 750);
+  assert.equal(result.processed, 2);
+  assert.equal(result.submitted, 2);
+  assert.equal(result.audioChunks, 2);
+  assert.ok(media.every(item => item.format === null));
+  assert.equal((await agent.actions()).length, 2);
+});
+
+test('latest mode replaces waiting work, samples by media time and drains the last frame', async () => {
+  const seen = [];
+  const frames = Array.from({ length: 25 }, (_, i) => video(Math.round(i * 1e6 / 24)));
+  let resume;
+  const blocked = new Promise(resolve => { resume = resolve; });
+  async function* source() { yield* frames; resume(); }
+  const result = await createAgent().observe(source(), {
+    fps: 4, onFrame: async f => { seen.push(f.timestamp); await blocked; },
+  });
+  assert.deepEqual(seen, [0, 1000000]);
+  assert.equal(result.last.timestamp, 1000000);
+  assert.equal(result.submitted, 25);
+  assert.equal(result.processed, 2);
+  assert.equal(result.sampledOut, 20);
+  assert.equal(result.replaced, 3);
+  assert.ok(frames.every(f => f.format === null));
+});
+
+test('abort and failures release stream ownership, preserve the error and call iterator.return', async () => {
+  for (const mode of ['all', 'latest']) {
+    const agent = createAgent();
+    const controller = new AbortController();
+    const frame = video(0);
+    let finalized = false;
+    async function* source() {
+      try { yield frame; } finally { finalized = true; }
+    }
+    await assert.rejects(agent.observe(source(), { mode, signal: controller.signal,
+      onFrame: () => { controller.abort(new Error('stop sampling')); },
+    }), /stop sampling/);
+    assert.ok(finalized);
+    assert.equal(frame.format, null);
+    const second = video(0);
+    await assert.rejects(agent.observe(stream(second), { mode, onFrame() { throw new Error('model failed'); } }), /model failed/);
+    assert.equal(second.format, null);
+    await assert.rejects(agent.observe(stream('not media'), { mode }), /VideoFrame/);
+  }
+});
+
+test('stream timestamps cannot go backwards even in all mode', async () => {
+  const frames = [video(2), video(1)];
+  await assert.rejects(createAgent().observe(stream(...frames), { mode: 'all' }), /nondecreasing/);
+  assert.ok(frames.every(f => f.format === null));
+});
+
+test('an idle producer does not hide cancellation or a failed consumer, even if next is outstanding', { timeout: 5000 }, async () => {
+  for (const failure of [false, true]) {
+    const controller = new AbortController();
+    let finishRead, returned = false;
+    const source = {
+      [Symbol.asyncIterator]() {
+        let first = true;
+        return {
+          async next() {
+            if (first) { first = false; return { value: video(1), done: false }; }
+            return new Promise(resolve => { finishRead = resolve; });
+          },
+          async return() { returned = true; return { done: true }; },
+        };
+      },
+    };
+    const reading = createAgent().observe(source, { signal: controller.signal, onFrame() {
+      if (failure) throw new Error('consumer failed');
+      controller.abort(new Error('aborted'));
+    } });
+    await assert.rejects(reading, failure ? /consumer failed/ : /aborted/);
+    assert.ok(returned);
+    const late = video(2);
+    finishRead({ value: late, done: false });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(late.format, null);
+  }
+});

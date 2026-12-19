@@ -1,0 +1,195 @@
+import { AudioData } from '../AudioData';
+import { VideoFrame } from '../VideoFrame';
+import { AudioSlice, AudioWindow, LatestFrameQueue } from '../agent-media';
+import { Box, capture, isObservation, masks, Observation, ScreenInput, validBox } from './frame';
+import { generate, Regression } from './regression';
+import { Action, ActionInput, Replay, StorageOptions, TraceStore } from './trace';
+import { ClickCheck, ClickRequest, verify } from './verify';
+
+export interface AgentOptions extends StorageOptions {
+  /** Fixed redactions applied to every input before model use and recording. */
+  readonly redact?: readonly Box[];
+}
+
+export interface StreamOptions {
+  /** Live mode replaces waiting frames. All mode applies backpressure and preserves every frame. */
+  readonly mode?: 'latest' | 'all';
+  readonly fps?: number;
+  readonly signal?: AbortSignal;
+  /** Defaults to 250 ms of preceding PCM. No audio is written to the trace. */
+  readonly audioWindowUs?: number;
+  readonly onFrame?: (observation: Observation, audio: readonly AudioSlice[]) => void | Promise<void>;
+}
+
+export interface StreamResult {
+  readonly last?: Observation;
+  readonly submitted: number;
+  readonly processed: number;
+  readonly sampledOut: number;
+  readonly replaced: number;
+  readonly audioChunks: number;
+}
+
+type Media = VideoFrame | AudioData;
+
+async function consume(
+  stream: AsyncIterable<Media>, redact: readonly Box[],
+  { mode = 'latest', fps = 4, signal, audioWindowUs = 250000, onFrame }: StreamOptions,
+): Promise<StreamResult> {
+  if (mode !== 'all' && mode !== 'latest') throw new TypeError('Invalid stream mode');
+  if (!Number.isSafeInteger(audioWindowUs) || audioWindowUs < 0) throw new RangeError('Invalid audio window');
+  signal?.throwIfAborted();
+  const audio = new AudioWindow();
+  let last: Observation | undefined;
+  let audioChunks = 0, total = 0;
+  let previous = -Infinity;
+  // Keep one interruptible read, without retaining a handler per frame on a long-lived promise.
+  let interrupt: ((error: unknown) => void) | undefined;
+  let failure: { reason: unknown } | undefined;
+  const stop = (reason: unknown) => {
+    failure ??= { reason };
+    interrupt?.(failure.reason);
+  };
+  const abort = () => stop(signal!.reason);
+  const process = async (frame: VideoFrame) => {
+    try {
+      signal?.throwIfAborted();
+      const t = frame.timestamp;
+      const preceding = audio.read(t - audioWindowUs, t);
+      const observation = await capture(frame, redact);
+      signal?.throwIfAborted();
+      await onFrame?.(observation, preceding);
+      last = observation;
+    } catch (error) {
+      stop(error);
+      throw error;
+    }
+  };
+  const queue = mode === 'latest' ? new LatestFrameQueue(process, { fps }) : undefined;
+  const iterator = stream[Symbol.asyncIterator]();
+  let finished = false, abandoned = false;
+  function read() {
+    return new Promise<IteratorResult<Media>>((resolve, reject) => {
+      if (failure) return reject(failure.reason);
+      interrupt = error => { abandoned = true; reject(error); };
+      Promise.resolve(iterator.next()).then(item => {
+        interrupt = undefined;
+        if (!abandoned) resolve(item);
+        else if (!item.done && (item.value instanceof VideoFrame || item.value instanceof AudioData)) {
+          item.value.close();
+        }
+      }, reject);
+    });
+  }
+  signal?.addEventListener('abort', abort, { once: true });
+  try {
+    while (true) {
+      const item = await read();
+      if (item.done) { finished = true; break; }
+      const media = item.value;
+      if (!(media instanceof VideoFrame || media instanceof AudioData)) {
+        throw new TypeError('Stream must yield VideoFrame or AudioData');
+      }
+      try {
+        if (failure) throw failure.reason;
+        if (media instanceof AudioData) {
+          audio.push(media);
+          audioChunks++;
+        } else if (queue) {
+          queue.submit(media);
+        } else {
+          if (media.timestamp < previous) throw new RangeError('Expected nondecreasing video timestamps');
+          previous = media.timestamp;
+          await process(media);
+          total++;
+        }
+      } finally {
+        media.close();
+      }
+    }
+    await queue?.close();
+    signal?.throwIfAborted();
+    const stats = queue?.stats;
+    return { last, audioChunks, submitted: stats?.submitted ?? total, processed: stats?.processed ?? total,
+      sampledOut: stats?.sampledOut ?? 0, replaced: stats?.replaced ?? 0 };
+  } catch (error) {
+    if (!finished && iterator.return) {
+      // An async generator can queue return() behind a stalled next(). Notify it but
+      // do not let that read prevent the consumer from receiving its original error.
+      const cleanup = (async () => { await iterator.return!(); })().catch(() => {});
+      if (!abandoned) await cleanup;
+    }
+    // Wait for the active callback but keep the original input or consumer error.
+    await queue?.close({ discardPending: true }).catch(() => {});
+    throw error;
+  } finally {
+    signal?.removeEventListener('abort', abort);
+  }
+}
+
+/** One recording session. All observations and decisions are explicit, never inferred by wall time. */
+export class Agent {
+  private readonly trace: TraceStore;
+  private readonly redact: readonly Box[];
+
+  constructor(options: AgentOptions = {}) {
+    this.trace = new TraceStore(options);
+    this.redact = masks(options.redact ?? []);
+  }
+
+  /** Single inputs are borrowed. Each item yielded by a stream transfers ownership. */
+  observe(source: ScreenInput): Promise<Observation>;
+  observe(source: AsyncIterable<Media>, options?: StreamOptions): Promise<StreamResult>;
+  observe(source: ScreenInput | AsyncIterable<Media>, options: StreamOptions = {}) {
+    if (source && typeof source === 'object' && Symbol.asyncIterator in source) {
+      return consume(source, this.redact, options);
+    }
+    return capture(source, this.redact);
+  }
+
+  private checkMasks(observation?: Observation) {
+    if (!observation) return;
+    for (const mask of this.redact) {
+      if (!observation.redactions.some(b => b.x === mask.x && b.y === mask.y &&
+          b.width === mask.width && b.height === mask.height)) {
+        throw new Error('Observation does not have the required redactions');
+      }
+    }
+  }
+
+  /** Advisory only. Never performs input, retries, or changes a target. */
+  async verifyBeforeClick(request: ClickRequest): Promise<ClickCheck> {
+    const args = { ...request, box: request.box && validBox(request.box) };
+    this.checkMasks(args.planned);
+    const current = isObservation(args.current) ? args.current : await this.observe(args.current);
+    this.checkMasks(current);
+    return verify(args, current);
+  }
+
+  /** Commit a complete action with its exact input, optional preflight and result. */
+  async remember(action: ActionInput): Promise<Action> {
+    this.checkMasks(action.planned ?? action.check?.planned);
+    this.checkMasks(action.check?.current);
+    this.checkMasks(action.after);
+    return this.trace.remember(action);
+  }
+
+  /** Load and verify the recorded images. Does not repeat any application actions. */
+  replay(action: string | Action): Promise<Replay> {
+    return this.trace.replay(action);
+  }
+
+  /** Discover recorded actions in media time order without loading the images. */
+  actions(): Promise<readonly Action[]> {
+    return this.trace.list();
+  }
+
+  /** Returns runnable source for review. The SDK never executes the generated test. */
+  async generateRegressionTest(action: string | Action, regression?: Regression): Promise<string> {
+    return generate(await this.replay(action), regression);
+  }
+}
+
+export function createAgent(options: AgentOptions = {}): Agent {
+  return new Agent(options);
+}
