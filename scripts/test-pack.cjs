@@ -28,7 +28,8 @@ try {
     assert.equal(component.version, pkg.version);
     packages.push(join(dir, component.filename));
   } else {
-    assert.ok(files.has('prebuilds/' + process.platform + '-' + process.arch + '/node-webcodecs.node'));
+    const subdir = process.argv[3] === 'ffmpeg8' ? 'ffmpeg8/' : '';
+    assert.ok(files.has('prebuilds/' + subdir + process.platform + '-' + process.arch + '/node-webcodecs.node'));
   }
   writeFileSync(join(dir, 'package.json'), JSON.stringify({name: 'consumer', private: true}));
   run('npm', ['install', '--no-fund', '--no-audit', '--no-package-lock', ...packages]);

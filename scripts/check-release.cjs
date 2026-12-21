@@ -28,6 +28,14 @@ for (const platform of ['darwin', 'linux']) {
     }
   }
 }
+const oldMac = 'prebuilds/ffmpeg8/darwin-arm64/node-webcodecs.node';
+assert.ok(files.has(oldMac), 'Missing macOS FFmpeg 8 binding');
+const legacy = fs.readFileSync(oldMac);
+assert.equal(legacy.readUInt32LE(0), 0xfeedfacf);
+assert.equal(legacy.readUInt32LE(4), 0x100000c);
+assert.ok(legacy.includes('/opt/homebrew/opt/ffmpeg/lib/libavcodec.62.dylib'));
+assert.ok(fs.readFileSync('prebuilds/darwin-arm64/node-webcodecs.node').includes('/opt/homebrew/opt/ffmpeg/lib/libavcodec.63.dylib'));
+assert.ok(fs.readFileSync('prebuilds/darwin-x64/node-webcodecs.node').includes('/usr/local/opt/ffmpeg/lib/libavcodec.62.dylib'));
 for (const name of ['dist/index.js','dist/agents.js','dist/register.js','dist/mediabunny.js',
   'mediabunny.mjs','native/gif_reader.h','native/codec_worker.h','scripts/install.js','CMakeLists.txt']) {
   assert.ok(files.has(name), name);
