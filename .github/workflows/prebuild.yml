@@ -52,7 +52,7 @@ jobs:
         run: brew install ffmpeg pkg-config
 
       - name: Install dependencies
-        run: npm ci --ignore-scripts
+        run: npm ci --ignore-scripts --no-fund --no-audit
 
       - name: Build TypeScript
         run: npm run build:ts
@@ -110,13 +110,22 @@ jobs:
           path: .ffmpeg-static/${{ matrix.platform }}-${{ matrix.arch }}
           key: ffmpeg-static-${{ matrix.platform }}-${{ matrix.arch }}-${{ hashFiles('scripts/ffmpeg-static/build.sh') }}
 
+      - name: Set up uv for the isolated build tools
+        if: runner.os == 'Linux' && steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.14.0'
+          enable-cache: false
+
       - name: Install FFmpeg build toolchain (Linux)
         if: runner.os == 'Linux' && steps.ffmpeg-cache.outputs.cache-hit != 'true'
         run: |
           apt-get update
-          apt-get install -y build-essential pkg-config nasm python3-pip
-          # bullseye's cmake/meson are too old for SVT-AV1/dav1d
-          pip3 install cmake meson ninja
+          apt-get install -y --no-install-recommends build-essential pkg-config nasm
+          # Preserve glibc 2.31 without relying on unavailable Bullseye pip packages.
+          uv venv --python 3.12 --managed-python /tmp/ffmpeg-tools
+          uv pip install --python /tmp/ffmpeg-tools/bin/python cmake==3.31.6 meson==1.8.2 ninja==1.11.1.4
+          echo /tmp/ffmpeg-tools/bin >> "$GITHUB_PATH"
 
       - name: Install FFmpeg build toolchain (macOS)
         if: runner.os == 'macOS' && steps.ffmpeg-cache.outputs.cache-hit != 'true'
@@ -133,7 +142,7 @@ jobs:
           apt-get install -y build-essential pkg-config cmake
 
       - name: Install dependencies
-        run: npm ci --ignore-scripts
+        run: npm ci --ignore-scripts --no-fund --no-audit
 
       - name: Build static addon
         run: |
@@ -265,7 +274,7 @@ jobs:
             pkg-config
 
       - name: Install dependencies
-        run: npm ci --ignore-scripts
+        run: npm ci --ignore-scripts --no-fund --no-audit
 
       - name: Build TypeScript
         run: npm run build:ts
