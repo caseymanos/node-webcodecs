@@ -3,6 +3,7 @@
 
 #include <napi.h>
 #include "packet.h"
+#include "gif_reader.h"
 #include <string>
 
 extern "C" {
@@ -31,6 +32,7 @@ private:
 
     std::string type_;
     Packet data_;
+    GifReader gif_;
     bool complete_;
     bool closed_;
     AVCodecContext* codecCtx_;
