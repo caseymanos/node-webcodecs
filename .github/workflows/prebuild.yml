@@ -6,6 +6,9 @@ on:
       - 'v*'
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   prebuild:
     runs-on: ${{ matrix.os }}
@@ -14,9 +17,9 @@ jobs:
       matrix:
         include:
           # macOS
-          - os: macos-15  # Intel (macos-13 retired)
+          - os: macos-15-intel  # macos-15 without a suffix is arm64
             arch: x64
-          - os: macos-14  # Apple Silicon
+          - os: macos-15  # Apple Silicon
             arch: arm64
           # Linux
           - os: ubuntu-24.04
@@ -25,12 +28,12 @@ jobs:
             arch: arm64
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 20
+          node-version: 22
 
       - name: Install FFmpeg (Ubuntu)
         if: runner.os == 'Linux'
@@ -49,7 +52,7 @@ jobs:
         run: brew install ffmpeg pkg-config
 
       - name: Install dependencies
-        run: npm ci
+        run: npm ci --ignore-scripts
 
       - name: Build TypeScript
         run: npm run build:ts
@@ -57,8 +60,13 @@ jobs:
       - name: Prebuild native module
         run: npm run prebuild
 
+      - name: Test dynamic tarball on the advertised hardware
+        run: |
+          test "$(node -p 'process.arch')" = "${{ matrix.arch }}"
+          node scripts/test-pack.cjs dynamic
+
       - name: Upload prebuilds
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: prebuild-${{ matrix.os }}-${{ matrix.arch }}
           path: prebuilds/
@@ -81,23 +89,23 @@ jobs:
             platform: linux
             arch: arm64
             container: node:20-bullseye
-          - os: macos-14
+          - os: macos-15
             platform: darwin
             arch: arm64
             container: ''
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Node.js
         if: runner.os == 'macOS'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 20
+          node-version: 22
 
       - name: Cache static FFmpeg
         id: ffmpeg-cache
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ffmpeg-static/${{ matrix.platform }}-${{ matrix.arch }}
           key: ffmpeg-static-${{ matrix.platform }}-${{ matrix.arch }}-${{ hashFiles('scripts/ffmpeg-static/build.sh') }}
@@ -151,18 +159,19 @@ jobs:
           mkdir -p node_modules/@node-webcodecs
           ln -s "$PWD/npm-static/${{ matrix.platform }}-${{ matrix.arch }}" "node_modules/@node-webcodecs/static-${{ matrix.platform }}-${{ matrix.arch }}"
           NODE_WEBCODECS_FORCE=static npm test
-          NODE_WEBCODECS_FORCE=static npm run test:integration
+          NODE_WEBCODECS_FORCE=static CI=false npm run test:integration
+          node scripts/test-pack.cjs static
 
       - name: Upload static package
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: static-${{ matrix.platform }}-${{ matrix.arch }}
           path: npm-static/
           retention-days: 30
 
   publish-static:
-    needs: static
-    runs-on: ubuntu-latest
+    needs: [static, prebuild]
+    runs-on: ubuntu-24.04
     if: startsWith(github.ref, 'refs/tags/v')
 
     # Required for npm OIDC trusted publishing
@@ -172,14 +181,14 @@ jobs:
 
     steps:
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           # no registry-url: it writes an _authToken .npmrc line, which
           # makes npm use token auth instead of OIDC trusted publishing
 
       - name: Download static packages
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: npm-static
           pattern: static-*
@@ -187,15 +196,18 @@ jobs:
 
       # npm trusted publishing (OIDC) requires npm >= 11.5.1
       - name: Update npm for trusted publishing
-        run: npm install -g npm@latest
+        run: npm install -g npm@11.13.0
 
       # Each @node-webcodecs/static-* package needs its own trusted-publisher
       # config on npmjs.com pointing at this repo + workflow.
       - name: Publish static packages
         run: |
-          for dir in npm-static/*/; do
+          set -euo pipefail
+          for dir in npm-static/{darwin-arm64,linux-arm64,linux-x64}; do
             name=$(cd "$dir" && npm pkg get name | tr -d '"')
             ver=$(cd "$dir" && npm pkg get version | tr -d '"')
+            test "$GITHUB_REF_NAME" = "v$ver"
+            test "$name" = "@node-webcodecs/static-${dir##*/}"
             # tolerate reruns after a partial publish
             if npm view "$name@$ver" version >/dev/null 2>&1; then
               echo "$name@$ver already published, skipping"
@@ -207,7 +219,7 @@ jobs:
 
   publish:
     needs: [prebuild, publish-static]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     if: startsWith(github.ref, 'refs/tags/v')
 
     # Required for npm OIDC trusted publishing
@@ -216,17 +228,17 @@ jobs:
       id-token: write
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           # no registry-url: it writes an _authToken .npmrc line, which
           # makes npm use token auth instead of OIDC trusted publishing
 
       - name: Download all prebuilds
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: prebuilds-all
           pattern: prebuild-*
@@ -235,10 +247,12 @@ jobs:
       - name: Organize prebuilds
         run: |
           mkdir -p prebuilds
-          cp -r prebuilds-all/* prebuilds/ || true
-          ls -la prebuilds/
+          cp -r prebuilds-all/* prebuilds/
+          for arch in darwin-arm64 darwin-x64 linux-arm64 linux-x64; do
+            test -s "prebuilds/$arch/node-webcodecs.node"
+          done
 
-      # Install FFmpeg dev libraries for npm install script fallback
+      # Match the FFmpeg ABI of the Linux dynamic prebuild.
       - name: Install FFmpeg (Ubuntu)
         run: |
           sudo apt-get update
@@ -251,23 +265,27 @@ jobs:
             pkg-config
 
       - name: Install dependencies
-        run: npm ci
+        run: npm ci --ignore-scripts
 
       - name: Build TypeScript
         run: npm run build:ts
 
       # npm trusted publishing (OIDC) requires npm >= 11.5.1; Node 20 bundles npm 10
       - name: Update npm for trusted publishing
-        run: npm install -g npm@latest
+        run: npm install -g npm@11.13.0
 
       # Injected at publish time (not committed) so local installs before the
       # static packages exist on npm don't fail resolution.
       - name: Add static prebuild optionalDependencies
         run: |
           VERSION=$(node -p "require('./package.json').version")
+          test "$GITHUB_REF_NAME" = "v$VERSION"
           npm pkg set "optionalDependencies.@node-webcodecs/static-linux-x64=$VERSION" \
                       "optionalDependencies.@node-webcodecs/static-linux-arm64=$VERSION" \
                       "optionalDependencies.@node-webcodecs/static-darwin-arm64=$VERSION"
+
+      - name: Validate all packaged prebuilds
+        run: node scripts/check-release.cjs
 
       - name: Publish to npm with provenance
         run: npm publish --access public --provenance
