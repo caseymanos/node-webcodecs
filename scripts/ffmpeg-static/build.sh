@@ -52,11 +52,17 @@ if [ "$PLATFORM" = darwin ]; then
   export MACOSX_DEPLOYMENT_TARGET=11.0
 fi
 
-fetch() { # fetch <url> <sha256> <strip-dir-name>
+fetch() { # fetch <url> <sha256> <strip-dir-name> [mirror]
   local url=$1 sha=$2 dir=$3
   local tarball="$BUILD_DIR/$(basename "$url")"
   if [ ! -f "$tarball" ]; then
-    curl -sfLo "$tarball" "$url"
+    # Some upstream redirects reach mirrors with broken certificate chains.
+    # Require HTTPS on every hop and the same pinned hash for either host.
+    if ! curl --proto '=https' -fsSL --retry 2 -o "$tarball.part" "$url"; then
+      [ -n "${4:-}" ] || return 1
+      curl --proto '=https' -fsSL --retry 2 -o "$tarball.part" "$4"
+    fi
+    mv "$tarball.part" "$tarball"
   fi
   echo "$sha  $tarball" | shasum -a 256 -c - >/dev/null
   rm -rf "$BUILD_DIR/$dir"
@@ -95,13 +101,15 @@ meson setup build-static --default-library=static --buildtype=release \
 ninja -C build-static -j"$JOBS" install
 
 echo "== opus $OPUS_VERSION"
-fetch "https://downloads.xiph.org/releases/opus/opus-$OPUS_VERSION.tar.gz" "$OPUS_SHA256" opus
+fetch "https://downloads.xiph.org/releases/opus/opus-$OPUS_VERSION.tar.gz" "$OPUS_SHA256" opus \
+  "https://sources.buildroot.net/opus/opus-$OPUS_VERSION.tar.gz"
 ./configure --prefix="$PREFIX" --disable-shared --enable-static --with-pic \
   --disable-doc --disable-extra-programs
 make -j"$JOBS" install
 
 echo "== lame $LAME_VERSION"
-fetch "https://downloads.sourceforge.net/project/lame/lame/$LAME_VERSION/lame-$LAME_VERSION.tar.gz" "$LAME_SHA256" lame
+fetch "https://downloads.sourceforge.net/project/lame/lame/$LAME_VERSION/lame-$LAME_VERSION.tar.gz" "$LAME_SHA256" lame \
+  "https://distfiles.macports.org/lame/lame-$LAME_VERSION.tar.gz"
 ./configure --prefix="$PREFIX" --disable-shared --enable-static --with-pic \
   --disable-frontend --disable-decoder
 make -j"$JOBS" install

@@ -111,14 +111,14 @@ jobs:
           key: ffmpeg-static-${{ matrix.platform }}-${{ matrix.arch }}-${{ hashFiles('scripts/ffmpeg-static/build.sh') }}
 
       - name: Set up uv for the isolated build tools
-        if: runner.os == 'Linux' && steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        if: runner.os == 'Linux'
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: '0.14.0'
           enable-cache: false
 
-      - name: Install FFmpeg build toolchain (Linux)
-        if: runner.os == 'Linux' && steps.ffmpeg-cache.outputs.cache-hit != 'true'
+      - name: Install FFmpeg and addon build tools (Linux)
+        if: runner.os == 'Linux'
         run: |
           apt-get update
           apt-get install -y --no-install-recommends build-essential pkg-config nasm
@@ -134,12 +134,6 @@ jobs:
       - name: Build static FFmpeg
         if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
         run: ./scripts/ffmpeg-static/build.sh
-
-      - name: Install compiler for addon (Linux, cache hit)
-        if: runner.os == 'Linux' && steps.ffmpeg-cache.outputs.cache-hit == 'true'
-        run: |
-          apt-get update
-          apt-get install -y build-essential pkg-config cmake
 
       - name: Install dependencies
         run: npm ci --ignore-scripts --no-fund --no-audit
