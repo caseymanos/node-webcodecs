@@ -3,6 +3,7 @@
  * Implements the W3C WebCodecs AudioDecoder interface
  */
 
+import { view, packetBytes, owned } from './buffers';
 import { AudioData, AudioDataInit, AudioSampleFormat } from './AudioData';
 import { EncodedAudioChunk } from './EncodedAudioChunk';
 import { isAudioCodecSupported, getFFmpegAudioDecoder, parseAacCodecString } from './codec-registry';
@@ -30,6 +31,7 @@ import { native } from './native';
 
 export class AudioDecoder {
   private _native: any;
+  private _generation = 0;
   private _state: CodecState = 'unconfigured';
   private _outputCallback: (data: AudioData) => void;
   private _errorCallback: (error: DOMException) => void;
@@ -162,19 +164,11 @@ export class AudioDecoder {
     };
 
     if (config.description) {
-      let desc: Uint8Array;
-      if (config.description instanceof ArrayBuffer) {
-        desc = new Uint8Array(config.description);
-      } else {
-        desc = new Uint8Array(
-          (config.description as ArrayBufferView).buffer,
-          (config.description as ArrayBufferView).byteOffset,
-          (config.description as ArrayBufferView).byteLength
-        );
-      }
-      codecParams.extradata = Buffer.from(desc);
+      codecParams.extradata = view(config.description);
     }
 
+    this._generation++;
+    this._decodeQueueSize = 0;
     this._native.configure(codecParams);
     this._config = config;
     this._state = 'configured';
@@ -185,14 +179,13 @@ export class AudioDecoder {
       throw new DOMException('Decoder is not configured', 'InvalidStateError');
     }
 
-    const data = new Uint8Array(chunk.byteLength);
-    chunk.copyTo(data);
+    const data = packetBytes(chunk);
 
     this._decodeQueueSize++;
 
     // Call native decode synchronously
     this._native.decode(
-      Buffer.from(data),
+      data,
       chunk.type === 'key',
       chunk.timestamp,
       chunk.duration ?? 0
@@ -225,7 +218,8 @@ export class AudioDecoder {
     }
 
     if (this._native) {
-      this._native.reset();
+      this._generation++;
+      this._native.close();
     }
     this._decodeQueueSize = 0;
     this._state = 'unconfigured';
@@ -233,6 +227,7 @@ export class AudioDecoder {
   }
 
   close(): void {
+    this._generation++;
     if (this._state === 'closed') return;
 
     if (this._native) {
@@ -251,15 +246,13 @@ export class AudioDecoder {
     numberOfChannels: number,
     timestamp: number
   ): void {
-    // Copy buffer data immediately since native buffer may be recycled
-    // Create a proper byte-level copy of the Float32Array
-    const bufferCopy = new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength).slice();
-
     // Defer callback to ensure decodeQueueSize > 0 when decode() returns
     // Use setImmediate to allow the event loop to process the listener registration
     this._pendingCallbacks++;
+    const generation = this._generation;
     setImmediate(() => {
       this._pendingCallbacks--;
+      if (generation !== this._generation) return;
       this._decodeQueueSize = Math.max(0, this._decodeQueueSize - 1);
 
       // Dispatch dequeue event
@@ -272,7 +265,8 @@ export class AudioDecoder {
           numberOfFrames,
           numberOfChannels,
           timestamp,
-          data: bufferCopy.buffer as ArrayBuffer,
+          data: buffer,
+          ...{ [owned]: true },
         });
 
         this._outputCallback(audioData);

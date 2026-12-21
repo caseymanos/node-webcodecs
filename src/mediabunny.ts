@@ -11,49 +11,42 @@
  * Requires `mediabunny` to be installed alongside this package.
  */
 import './register';
-import { VideoFrame } from './VideoFrame';
+import { bindExactSink } from './exact';
+import { registerTransform } from './transform';
 
-// Runtime-only dependency: mediabunny is an optional peer, so don't bind to
-// its types at compile time
-// eslint-disable-next-line @typescript-eslint/no-var-requires
-const mediabunny = require('mediabunny');
+// Mediabunny is an optional peer.
+registerTransform(require('mediabunny'));
 
-type TransformDescription = {
-  width: number;
-  height: number;
-  fit: 'fill' | 'contain' | 'cover';
-  rotation: 0 | 90 | 180 | 270;
-  crop: { left: number; top: number; width: number; height: number };
-  alpha: 'keep' | 'discard';
-};
+// Keep this entry point usable as a side-effect import. Referencing the peer
+// in emitted declarations loads its ambient browser types even for consumers
+// who do not use exactSink. Keep the full peer-specific types in ./exact.
+export interface ExactVideoTrack {
+  getDecoderConfig(): Promise<{ codec: string } | null>;
+  canBeTransparent(): Promise<boolean>;
+  getRotation(): Promise<number>;
+  getFlip(): Promise<boolean>;
+}
 
-mediabunny.registerVideoSampleTransformer(
-  (sample: any, d: TransformDescription) => {
-    // Handle the plain resize path; decline anything needing rotation,
-    // cropping, or letterboxing so Mediabunny can report it clearly
-    if (d.rotation !== 0) return null;
+/** The common subset of Mediabunny VideoSample used for exact replay. */
+export interface ExactVideoSample {
+  readonly timestamp: number;
+  readonly duration: number;
+  readonly microsecondTimestamp: number;
+  readonly microsecondDuration: number;
+  readonly codedWidth: number;
+  readonly codedHeight: number;
+  readonly displayWidth: number;
+  readonly displayHeight: number;
+  toVideoFrame(): import('./VideoFrame').VideoFrame;
+  close(): void;
+}
 
-    const fullCrop =
-      !d.crop ||
-      ((d.crop.left ?? 0) === 0 &&
-        (d.crop.top ?? 0) === 0 &&
-        d.crop.width === sample.codedWidth &&
-        d.crop.height === sample.codedHeight);
-    if (!fullCrop) return null;
+export interface ExactSink {
+  /** Time in seconds. The caller owns and must close each returned sample. */
+  getSample(time: number): Promise<ExactVideoSample | null>;
+  close(): void;
+}
 
-    if (d.fit !== 'fill') {
-      // contain/cover only reduce to a plain scale when aspect ratio is kept
-      const srcRatio = sample.codedWidth / sample.codedHeight;
-      const dstRatio = d.width / d.height;
-      if (Math.abs(srcRatio - dstRatio) > 0.001) return null;
-    }
-
-    const frame = sample.toVideoFrame() as VideoFrame;
-    try {
-      const scaled = frame._scale(d.width, d.height);
-      return new mediabunny.VideoSample(scaled);
-    } finally {
-      frame.close();
-    }
-  }
-);
+/** Use an InputVideoTrack from the same Mediabunny module instance. */
+export const exactSink = bindExactSink(require('mediabunny')) as unknown as
+  (track: ExactVideoTrack) => Promise<ExactSink>;

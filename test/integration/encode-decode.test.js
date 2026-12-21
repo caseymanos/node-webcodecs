@@ -145,7 +145,7 @@ async function testEncodeI420Frame() {
 
   // Create I420 frame (Y + U + V planes)
   const ySize = 320 * 240;
-  const uvSize = 80 * 120;  // width/2 * height/2
+  const uvSize = 160 * 120;  // width/2 * height/2
   const data = new Uint8Array(ySize + uvSize * 2);
 
   // Y plane - gray

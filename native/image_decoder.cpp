@@ -2,8 +2,6 @@
 #include "frame.h"
 #include <map>
 
-Napi::FunctionReference ImageDecoderNative::constructor;
-
 static const std::map<std::string, AVCodecID> mimeToCodec = {
     {"image/jpeg", AV_CODEC_ID_MJPEG},
     {"image/png", AV_CODEC_ID_PNG},
@@ -23,9 +21,6 @@ Napi::Object ImageDecoderNative::Init(Napi::Env env, Napi::Object exports) {
         InstanceAccessor("complete", &ImageDecoderNative::GetComplete, nullptr),
         InstanceAccessor("type", &ImageDecoderNative::GetType, nullptr),
     });
-
-    constructor = Napi::Persistent(func);
-    constructor.SuppressDestruct();
 
     exports.Set("ImageDecoderNative", func);
     return exports;
@@ -70,20 +65,18 @@ ImageDecoderNative::ImageDecoderNative(const Napi::CallbackInfo& info)
         Napi::Value dataVal = config.Get("data");
         if (dataVal.IsBuffer()) {
             auto buf = dataVal.As<Napi::Buffer<uint8_t>>();
-            data_.assign(buf.Data(), buf.Data() + buf.Length());
+            data_ = packetCopy(buf.Data(), buf.Length());
             complete_ = true;
         } else if (dataVal.IsArrayBuffer()) {
             auto ab = dataVal.As<Napi::ArrayBuffer>();
-            data_.assign(static_cast<uint8_t*>(ab.Data()),
-                        static_cast<uint8_t*>(ab.Data()) + ab.ByteLength());
+            data_ = packetCopy(static_cast<uint8_t*>(ab.Data()), ab.ByteLength());
             complete_ = true;
         } else if (dataVal.IsTypedArray()) {
             auto ta = dataVal.As<Napi::TypedArray>();
             auto ab = ta.ArrayBuffer();
             size_t offset = ta.ByteOffset();
             size_t length = ta.ByteLength();
-            data_.assign(static_cast<uint8_t*>(ab.Data()) + offset,
-                        static_cast<uint8_t*>(ab.Data()) + offset + length);
+            data_ = packetCopy(static_cast<uint8_t*>(ab.Data()) + offset, length);
             complete_ = true;
         }
     }
@@ -121,11 +114,18 @@ Napi::Value ImageDecoderNative::Decode(const Napi::CallbackInfo& info) {
         return env.Undefined();
     }
 
-    if (data_.empty()) {
+    if (!data_ || !data_->size) {
         Napi::Error::New(env, "No image data").ThrowAsJavaScriptException();
         return env.Undefined();
     }
 
+    const bool gif = type_ == "image/gif";
+    const uint32_t requested = gif && info[0].IsNumber() ? info[0].As<Napi::Number>().Uint32Value() : 0;
+    if (gif && requested < gif_.next) {
+        // Backward seeks must reconstruct the canvas from the logical screen.
+        avcodec_free_context(&codecCtx_);
+        gif_ = {};
+    }
     // Initialize codec context if not already done
     if (!codecCtx_) {
         codecCtx_ = avcodec_alloc_context3(codec_);
@@ -145,48 +145,43 @@ Napi::Value ImageDecoderNative::Decode(const Napi::CallbackInfo& info) {
         }
     }
 
-    // Create packet
-    AVPacket* pkt = av_packet_alloc();
-    if (!pkt) {
-        Napi::Error::New(env, "Failed to allocate packet").ThrowAsJavaScriptException();
-        return env.Undefined();
-    }
-
-    pkt->data = data_.data();
-    pkt->size = static_cast<int>(data_.size());
-
-    // Send packet
-    int ret = avcodec_send_packet(codecCtx_, pkt);
-    av_packet_free(&pkt);
-
-    if (ret < 0) {
-        char errBuf[256];
-        av_strerror(ret, errBuf, sizeof(errBuf));
-        Napi::Error::New(env, std::string("Failed to decode image: ") + errBuf).ThrowAsJavaScriptException();
-        return env.Undefined();
-    }
-
-    // Receive frame
     AVFrame* frame = av_frame_alloc();
     if (!frame) {
         Napi::Error::New(env, "Failed to allocate frame").ThrowAsJavaScriptException();
         return env.Undefined();
     }
-
-    ret = avcodec_receive_frame(codecCtx_, frame);
-
-    if (ret < 0) {
-        av_frame_free(&frame);
-        if (ret == AVERROR(EAGAIN)) {
-            Napi::Error::New(env, "Need more data to decode").ThrowAsJavaScriptException();
-        } else if (ret == AVERROR_EOF) {
-            Napi::Error::New(env, "End of file").ThrowAsJavaScriptException();
-        } else {
-            char errBuf[256];
-            av_strerror(ret, errBuf, sizeof(errBuf));
-            Napi::Error::New(env, std::string("Failed to receive decoded frame: ") + errBuf).ThrowAsJavaScriptException();
+    int64_t timestamp = 0, delay = 0;
+    for (;;) {
+        Packet picture;
+        if (gif) {
+            auto status = gif_.read(data_.get(), picture, delay);
+            if (status != GifReader::Status::Picture) {
+                av_frame_free(&frame);
+                if (status == GifReader::Status::End)
+                    Napi::RangeError::New(env, "GIF frame index out of range").ThrowAsJavaScriptException();
+                else
+                    Napi::Error::New(env, "Invalid or incomplete GIF picture").ThrowAsJavaScriptException();
+                return env.Undefined();
+            }
         }
-        return env.Undefined();
+        int rc = avcodec_send_packet(codecCtx_, gif ? picture.get() : data_.get());
+        if (rc >= 0) rc = avcodec_receive_frame(codecCtx_, frame);
+        if (rc < 0) {
+            av_frame_free(&frame);
+            if (gif) {
+                avcodec_free_context(&codecCtx_);
+                gif_ = {};
+            }
+            char message[AV_ERROR_MAX_STRING_SIZE];
+            av_strerror(rc, message, sizeof(message));
+            Napi::Error::New(env, std::string("Image decode failed: ") + message).ThrowAsJavaScriptException();
+            return env.Undefined();
+        }
+        if (!gif) break;
+        timestamp = gif_.time;
+        gif_.time += delay;
+        if (gif_.next++ == requested) break;
+        av_frame_unref(frame);
     }
 
     // Create result object
@@ -196,13 +191,20 @@ Napi::Value ImageDecoderNative::Decode(const Napi::CallbackInfo& info) {
     Napi::Object frameObj = VideoFrameNative::NewInstance(env, frame);
 
     result.Set("image", frameObj);
+    if (gif) {
+        result.Set("timestamp", Napi::Number::New(env, static_cast<double>(timestamp)));
+        if (delay) result.Set("duration", Napi::Number::New(env, static_cast<double>(delay)));
+    }
     result.Set("complete", Napi::Boolean::New(env, true));
 
     return result;
 }
 
 void ImageDecoderNative::Reset(const Napi::CallbackInfo& info) {
-    if (codecCtx_) {
+    if (type_ == "image/gif") {
+        avcodec_free_context(&codecCtx_);
+        gif_ = {};
+    } else if (codecCtx_) {
         avcodec_flush_buffers(codecCtx_);
     }
 }
@@ -213,7 +215,7 @@ void ImageDecoderNative::Close(const Napi::CallbackInfo& info) {
         avcodec_free_context(&codecCtx_);
         codecCtx_ = nullptr;
     }
-    data_.clear();
+    data_.reset();
 }
 
 Napi::Value ImageDecoderNative::GetComplete(const Napi::CallbackInfo& info) {

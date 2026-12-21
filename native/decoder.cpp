@@ -1,7 +1,6 @@
+#include "packet.h"
 #include "decoder.h"
 #include "frame.h"
-
-Napi::FunctionReference VideoDecoderNative::constructor;
 
 Napi::Object VideoDecoderNative::Init(Napi::Env env, Napi::Object exports) {
     Napi::Function func = DefineClass(env, "VideoDecoderNative", {
@@ -11,9 +10,6 @@ Napi::Object VideoDecoderNative::Init(Napi::Env env, Napi::Object exports) {
         InstanceMethod("reset", &VideoDecoderNative::Reset),
         InstanceMethod("close", &VideoDecoderNative::Close),
     });
-
-    constructor = Napi::Persistent(func);
-    constructor.SuppressDestruct();
 
     exports.Set("VideoDecoderNative", func);
     return exports;
@@ -33,8 +29,8 @@ VideoDecoderNative::VideoDecoderNative(const Napi::CallbackInfo& info)
     }
 
     // Store callbacks directly for synchronous operations
-    outputCallback_ = Napi::Persistent(info[0].As<Napi::Function>());
-    errorCallback_ = Napi::Persistent(info[1].As<Napi::Function>());
+    info.This().As<Napi::Object>().Set("output", info[0]);
+    info.This().As<Napi::Object>().Set("error", info[1]);
 }
 
 VideoDecoderNative::~VideoDecoderNative() {
@@ -118,6 +114,17 @@ void VideoDecoderNative::Configure(const Napi::CallbackInfo& info) {
 
     // 0 = auto-detect core count; default of 1 leaves multicore decode on the table
     codecCtx_->thread_count = 0;
+    if (config.Has("optimizeForLatency") && config.Get("optimizeForLatency").ToBoolean().Value()) {
+        codecCtx_->thread_type = FF_THREAD_SLICE;
+        codecCtx_->flags |= AV_CODEC_FLAG_LOW_DELAY;
+    }
+
+    // Some AVC streams omit their reorder depth. Emitting the first P-frame
+    // immediately can cause FFmpeg to discard the B-frame that follows it in
+    // decode order. Keep one slot until the stream establishes its own depth.
+    if (codec_->id == AV_CODEC_ID_H264 && !(codecCtx_->flags & AV_CODEC_FLAG_LOW_DELAY)) {
+        codecCtx_->has_b_frames = 1;
+    }
 
     // Open codec
     int ret = avcodec_open2(codecCtx_, codec_, nullptr);
@@ -146,9 +153,8 @@ void VideoDecoderNative::Decode(const Napi::CallbackInfo& info) {
     int64_t duration = info[3].As<Napi::Number>().Int64Value();
 
     // Create packet from data
-    AVPacket* packet = av_packet_alloc();
-    packet->data = data.Data();
-    packet->size = data.Length();
+    auto packet = packetCopy(data.Data(), data.Length());
+    if (!packet) { EmitError(env, "Packet allocation failed"); return; }
     packet->pts = timestamp;
     packet->dts = timestamp;
     packet->duration = duration;
@@ -158,12 +164,11 @@ void VideoDecoderNative::Decode(const Napi::CallbackInfo& info) {
     }
 
     // Send packet to decoder
-    int ret = avcodec_send_packet(codecCtx_, packet);
+    int ret = avcodec_send_packet(codecCtx_, packet.get());
     if (ret < 0) {
         char errBuf[256];
         av_strerror(ret, errBuf, sizeof(errBuf));
         EmitError(env, std::string("Decode error: ") + errBuf);
-        av_packet_free(&packet);
         return;
     }
 
@@ -180,19 +185,17 @@ void VideoDecoderNative::Decode(const Napi::CallbackInfo& info) {
             break;
         }
 
-        // Clone frame and emit
-        AVFrame* outputFrame = av_frame_clone(frame);
-        EmitFrame(env, outputFrame, timestamp, duration);
-        av_frame_unref(frame);
+        EmitFrame(env, frame, frame->pts == AV_NOPTS_VALUE ? timestamp : frame->pts, NWC_FRAME_DURATION(frame));
+        frame = codecCtx_ ? av_frame_alloc() : nullptr;
+        if (!frame) break;
     }
 
     av_frame_free(&frame);
-    av_packet_free(&packet);
 }
 
 void VideoDecoderNative::EmitFrame(Napi::Env env, AVFrame* frame, int64_t timestamp, int64_t duration) {
     Napi::Object nativeFrame = VideoFrameNative::NewInstance(env, frame);
-    outputCallback_.Value().Call({
+    Value().Get("output").As<Napi::Function>().Call({
         nativeFrame,
         Napi::Number::New(env, timestamp),
         Napi::Number::New(env, duration)
@@ -200,7 +203,7 @@ void VideoDecoderNative::EmitFrame(Napi::Env env, AVFrame* frame, int64_t timest
 }
 
 void VideoDecoderNative::EmitError(Napi::Env env, const std::string& message) {
-    errorCallback_.Value().Call({ Napi::String::New(env, message) });
+    Value().Get("error").As<Napi::Function>().Call({ Napi::String::New(env, message) });
 }
 
 Napi::Value VideoDecoderNative::Flush(const Napi::CallbackInfo& info) {
@@ -213,11 +216,12 @@ Napi::Value VideoDecoderNative::Flush(const Napi::CallbackInfo& info) {
         AVFrame* frame = av_frame_alloc();
         int ret;
         while ((ret = avcodec_receive_frame(codecCtx_, frame)) >= 0) {
-            AVFrame* outputFrame = av_frame_clone(frame);
-            EmitFrame(env, outputFrame, frame->pts, NWC_FRAME_DURATION(frame));
-            av_frame_unref(frame);
+            EmitFrame(env, frame, frame->pts, NWC_FRAME_DURATION(frame));
+            frame = codecCtx_ ? av_frame_alloc() : nullptr;
+            if (!frame) break;
         }
         av_frame_free(&frame);
+        if (codecCtx_) avcodec_flush_buffers(codecCtx_);
     }
 
     // Return promise that resolves when queue is empty

@@ -1,10 +1,9 @@
+#include "encoder_restart.h"
 #include "encoder.h"
 #include "frame.h"
 #include "hw_accel.h"
 #include "color.h"
 #include "svc.h"
-
-Napi::FunctionReference VideoEncoderNative::constructor;
 
 Napi::Object VideoEncoderNative::Init(Napi::Env env, Napi::Object exports) {
     Napi::Function func = DefineClass(env, "VideoEncoderNative", {
@@ -15,9 +14,6 @@ Napi::Object VideoEncoderNative::Init(Napi::Env env, Napi::Object exports) {
         InstanceMethod("close", &VideoEncoderNative::Close),
     });
 
-    constructor = Napi::Persistent(func);
-    constructor.SuppressDestruct();
-
     exports.Set("VideoEncoderNative", func);
     return exports;
 }
@@ -26,7 +22,6 @@ VideoEncoderNative::VideoEncoderNative(const Napi::CallbackInfo& info)
     : Napi::ObjectWrap<VideoEncoderNative>(info)
     , codecCtx_(nullptr)
     , codec_(nullptr)
-    , swsCtx_(nullptr)
     , hwType_(HWAccel::Type::None)
     , hwDeviceCtx_(nullptr)
     , hwFramesCtx_(nullptr)
@@ -50,14 +45,12 @@ VideoEncoderNative::VideoEncoderNative(const Napi::CallbackInfo& info)
     }
 
     // Store callbacks directly instead of using ThreadSafeFunction for sync operations
-    outputCallback_ = Napi::Persistent(info[0].As<Napi::Function>());
-    errorCallback_ = Napi::Persistent(info[1].As<Napi::Function>());
+    info.This().As<Napi::Object>().Set("output", info[0]);
+    info.This().As<Napi::Object>().Set("error", info[1]);
 }
 
 VideoEncoderNative::~VideoEncoderNative() {
-    if (swsCtx_) {
-        sws_freeContext(swsCtx_);
-    }
+    scaler_.reset();
 
     if (hwFramesCtx_) {
         av_buffer_unref(&hwFramesCtx_);
@@ -77,8 +70,9 @@ void VideoEncoderNative::configureEncoderOptions(const std::string& encoderName,
 
     // Global realtime optimizations - threading and delay
     if (isRealtime) {
-        codecCtx_->thread_count = 1;  // Single thread for lowest latency
-        codecCtx_->thread_type = 0;   // Disable threading
+        codecCtx_->thread_count = (encoderName == "libx264" || encoderName == "libvpx-vp9")
+            ? std::clamp(height_ / 180, 1, 8) : 1;
+        codecCtx_->thread_type = 0;   // No frame-level delay
         codecCtx_->delay = 0;         // No delay
         codecCtx_->max_b_frames = 0;  // No B-frames for lowest latency
         codecCtx_->refs = 1;          // Single reference frame
@@ -525,6 +519,13 @@ void VideoEncoderNative::Encode(const Napi::CallbackInfo& info) {
         return;
     }
 
+    if (drained_) {
+        if (restartEncoder(codecCtx_, codec_) < 0) {
+            EmitError(env, "Encoder restart failed");
+            return;
+        }
+        drained_ = false;
+    }
     // Get native frame from VideoFrameNative
     VideoFrameNative* frameWrapper = Napi::ObjectWrap<VideoFrameNative>::Unwrap(info[0].As<Napi::Object>());
     AVFrame* srcFrame = frameWrapper->GetFrame();
@@ -543,82 +544,29 @@ void VideoEncoderNative::Encode(const Napi::CallbackInfo& info) {
         targetFormat = AV_PIX_FMT_YUV420P;
     }
 
-    // Check if input has alpha and we want to preserve it
-    bool inputHasAlpha = (srcFrame->format == AV_PIX_FMT_RGBA ||
-                          srcFrame->format == AV_PIX_FMT_BGRA ||
-                          srcFrame->format == AV_PIX_FMT_YUVA420P);
-
-    // If alpha mode is 'keep' and input has alpha, ensure we use YUVA420P
-    if (alpha_ && inputHasAlpha && targetFormat == AV_PIX_FMT_YUV420P) {
-        targetFormat = AV_PIX_FMT_YUVA420P;
-    }
-
-    // Clone and convert frame
     AVFrame* frame = av_frame_alloc();
-    frame->format = targetFormat;
-    frame->width = width_;
-    frame->height = height_;
-    frame->pts = timestamp;
-
-    int ret = av_frame_get_buffer(frame, 0);
-    if (ret < 0) {
-        av_frame_free(&frame);
-        char errBuf[256];
-        av_strerror(ret, errBuf, sizeof(errBuf));
-        Napi::Error::New(env, std::string("Failed to allocate frame: ") + errBuf).ThrowAsJavaScriptException();
+    if (!frame) {
+        Napi::Error::New(env, "Frame allocation failed").ThrowAsJavaScriptException();
         return;
     }
 
-    // Convert pixel format if needed
-    if (srcFrame->format != targetFormat ||
-        srcFrame->width != width_ ||
-        srcFrame->height != height_) {
-
-        if (!swsCtx_) {
-            // sws_getContext is single-threaded; build via sws_alloc_context so
-            // conversion can use all cores (threads=0 -> auto, FFmpeg 5.1+)
-            swsCtx_ = sws_alloc_context();
-            av_opt_set_int(swsCtx_, "srcw", srcFrame->width, 0);
-            av_opt_set_int(swsCtx_, "srch", srcFrame->height, 0);
-            av_opt_set_int(swsCtx_, "src_format", srcFrame->format, 0);
-            av_opt_set_int(swsCtx_, "dstw", width_, 0);
-            av_opt_set_int(swsCtx_, "dsth", height_, 0);
-            av_opt_set_int(swsCtx_, "dst_format", targetFormat, 0);
-            av_opt_set_int(swsCtx_, "sws_flags", SWS_BILINEAR, 0);
-            av_opt_set_int(swsCtx_, "threads", 0, 0);
-            if (sws_init_context(swsCtx_, nullptr, nullptr) < 0) {
-                sws_freeContext(swsCtx_);
-                swsCtx_ = nullptr;
-            }
-
-            if (!swsCtx_) {
-                av_frame_free(&frame);
-                Napi::Error::New(env, "Failed to create scaler context").ThrowAsJavaScriptException();
-                return;
-            }
-        }
-
-        sws_scale_frame(swsCtx_, frame, srcFrame);
+    int ret;
+    if (srcFrame->format == targetFormat && srcFrame->width == width_ && srcFrame->height == height_) {
+        ret = av_frame_ref(frame, srcFrame);
     } else {
-        // OPTIMIZATION: Use av_frame_ref for zero-copy when formats match exactly
-        // This just increments the reference count instead of copying data
-        av_frame_free(&frame);  // Free the pre-allocated frame
-        frame = av_frame_alloc();
-        if (!frame) {
-            Napi::Error::New(env, "Failed to allocate frame for reference").ThrowAsJavaScriptException();
-            return;
-        }
-        int ref_ret = av_frame_ref(frame, srcFrame);
-        if (ref_ret < 0) {
-            av_frame_free(&frame);
-            char errBuf[256];
-            av_strerror(ref_ret, errBuf, sizeof(errBuf));
-            Napi::Error::New(env, std::string("Failed to reference frame: ") + errBuf).ThrowAsJavaScriptException();
-            return;
-        }
-        frame->pts = timestamp;  // Set the timestamp on the referenced frame
+        frame->format = targetFormat;
+        frame->width = width_;
+        frame->height = height_;
+        ret = av_frame_get_buffer(frame, 0);
+        if (ret >= 0) ret = scaler_.run(frame, srcFrame);
     }
-
+    if (ret < 0) {
+        av_frame_free(&frame);
+        Napi::Error::New(env, "Cannot prepare encoder frame").ThrowAsJavaScriptException();
+        return;
+    }
+    frame->pts = timestamp;
+    frame->pict_type = AV_PICTURE_TYPE_NONE;
     // Set keyframe flag
     if (forceKeyframe) {
         frame->pict_type = AV_PICTURE_TYPE_I;
@@ -651,6 +599,7 @@ void VideoEncoderNative::Encode(const Napi::CallbackInfo& info) {
         bool isKeyframe = (packet->flags & AV_PKT_FLAG_KEY) != 0;
         EmitChunk(env, packet, isKeyframe);
         av_packet_unref(packet);
+        if (!codecCtx_) break;
     }
     av_packet_free(&packet);
 }
@@ -674,7 +623,7 @@ void VideoEncoderNative::EmitChunk(Napi::Env env, AVPacket* packet, bool isKeyfr
         }
     }
 
-    outputCallback_.Value().Call({
+    Value().Get("output").As<Napi::Function>().Call({
         buffer,
         Napi::Boolean::New(env, isKeyframe),
         Napi::Number::New(env, packet->pts),
@@ -685,14 +634,15 @@ void VideoEncoderNative::EmitChunk(Napi::Env env, AVPacket* packet, bool isKeyfr
 }
 
 void VideoEncoderNative::EmitError(Napi::Env env, const std::string& message) {
-    errorCallback_.Value().Call({ Napi::String::New(env, message) });
+    Value().Get("error").As<Napi::Function>().Call({ Napi::String::New(env, message) });
 }
 
 Napi::Value VideoEncoderNative::Flush(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
 
     // Flush encoder by sending NULL frame
-    if (configured_ && codecCtx_) {
+    if (configured_ && codecCtx_ && !drained_) {
+        drained_ = true;
         avcodec_send_frame(codecCtx_, nullptr);
 
         AVPacket* packet = av_packet_alloc();
@@ -701,6 +651,7 @@ Napi::Value VideoEncoderNative::Flush(const Napi::CallbackInfo& info) {
             bool isKeyframe = (packet->flags & AV_PKT_FLAG_KEY) != 0;
             EmitChunk(env, packet, isKeyframe);
             av_packet_unref(packet);
+            if (!codecCtx_) break;
         }
         av_packet_free(&packet);
     }
@@ -719,10 +670,7 @@ void VideoEncoderNative::Reset(const Napi::CallbackInfo& info) {
 }
 
 void VideoEncoderNative::Close(const Napi::CallbackInfo& info) {
-    if (swsCtx_) {
-        sws_freeContext(swsCtx_);
-        swsCtx_ = nullptr;
-    }
+    scaler_.reset();
 
     if (hwFramesCtx_) {
         av_buffer_unref(&hwFramesCtx_);

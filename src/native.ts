@@ -28,6 +28,12 @@ const staticPackage = `@node-webcodecs/static-${process.platform}-${process.arch
 
 let loadedVariant: NativeVariant | undefined;
 
+// Earlier binaries accept different audio buffers and async callback arguments.
+// Pair the wrapper with a matching build instead of hanging on the first flush.
+function verifyBinding(binding: any): void {
+  if (binding?.bindingApi !== 2) throw new Error('Outdated native binding. Run npm run build:native.');
+}
+
 function loadNodeGypBuild(requireSource: boolean): any {
   const resolved = nodeGypBuild.path(packageRoot);
   const isPrebuild = resolved.includes(`${path.sep}prebuilds${path.sep}`);
@@ -36,27 +42,39 @@ function loadNodeGypBuild(requireSource: boolean): any {
   }
   // eslint-disable-next-line @typescript-eslint/no-var-requires
   const binding = require(resolved);
+  verifyBinding(binding);
   loadedVariant = isPrebuild ? 'dynamic' : 'source';
+  return binding;
+}
+
+// The normal Homebrew formula moved to FFmpeg 9. Keep the old FFmpeg 8
+// install names available to Apple Silicon apps before falling back to static.
+function loadMacFFmpeg8(): any {
+  const binding = require(path.join(packageRoot, 'prebuilds', 'ffmpeg8', 'darwin-arm64', 'node-webcodecs.node'));
+  verifyBinding(binding);
+  loadedVariant = 'dynamic';
   return binding;
 }
 
 function loadStatic(): any {
   // eslint-disable-next-line @typescript-eslint/no-var-requires
   const binding = require(staticPackage);
+  verifyBinding(binding);
   loadedVariant = 'static';
   return binding;
 }
 
 function load(): any {
   const force = process.env.NODE_WEBCODECS_FORCE;
+  const dynamic: Array<[string, () => any]> = [['dynamic', () => loadNodeGypBuild(false)]];
+  if (process.platform === 'darwin' && process.arch === 'arm64') {
+    dynamic.push(['dynamic (FFmpeg 8)', loadMacFFmpeg8]);
+  }
   const attempts: Array<[string, () => any]> =
     force === 'static' ? [['static', loadStatic]]
-    : force === 'dynamic' ? [['dynamic', () => loadNodeGypBuild(false)]]
+    : force === 'dynamic' ? dynamic
     : force === 'source' ? [['source', () => loadNodeGypBuild(true)]]
-    : [
-        ['dynamic', () => loadNodeGypBuild(false)],
-        ['static', loadStatic],
-      ];
+    : [...dynamic, ['static', loadStatic]];
 
   const errors: string[] = [];
   for (const [name, attempt] of attempts) {

@@ -87,5 +87,5 @@ else()
     )
 endif()
 
-# Define N-API version
-target_compile_definitions(${PROJECT_NAME} PRIVATE NAPI_VERSION=8)
+# During worker termination V8 can refuse a JS rethrow. Avoid aborting the host.
+target_compile_definitions(${PROJECT_NAME} PRIVATE NAPI_VERSION=8 NODE_API_SWALLOW_UNTHROWABLE_EXCEPTIONS)

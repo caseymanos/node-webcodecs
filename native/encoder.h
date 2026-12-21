@@ -3,6 +3,7 @@
 
 #include <napi.h>
 #include "hw_accel.h"
+#include "scaler.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -19,8 +20,6 @@ public:
     ~VideoEncoderNative();
 
 private:
-    static Napi::FunctionReference constructor;
-
     void Configure(const Napi::CallbackInfo& info);
     void Encode(const Napi::CallbackInfo& info);
     Napi::Value Flush(const Napi::CallbackInfo& info);
@@ -33,16 +32,14 @@ private:
 
     AVCodecContext* codecCtx_;
     const AVCodec* codec_;
-    SwsContext* swsCtx_;
+    Scaler scaler_;
+    bool drained_ = false;
 
     // Hardware acceleration
     HWAccel::Type hwType_;
     AVBufferRef* hwDeviceCtx_;
     AVBufferRef* hwFramesCtx_;
     AVPixelFormat hwInputFormat_;
-
-    Napi::FunctionReference outputCallback_;
-    Napi::FunctionReference errorCallback_;
 
     bool configured_;
     bool avcAnnexB_;

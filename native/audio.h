@@ -16,7 +16,6 @@ class AudioDataNative : public Napi::ObjectWrap<AudioDataNative> {
 public:
     static Napi::Object Init(Napi::Env env, Napi::Object exports);
     static Napi::Object NewInstance(Napi::Env env);
-    static Napi::FunctionReference constructor;
 
     AudioDataNative(const Napi::CallbackInfo& info);
     ~AudioDataNative();
@@ -24,7 +23,6 @@ public:
     AVFrame* GetFrame() const { return frame_; }
 
 private:
-
     Napi::Value AllocationSize(const Napi::CallbackInfo& info);
     void CopyTo(const Napi::CallbackInfo& info);
     void Close(const Napi::CallbackInfo& info);
@@ -45,8 +43,6 @@ public:
     ~AudioDecoderNative();
 
 private:
-    static Napi::FunctionReference constructor;
-
     void Configure(const Napi::CallbackInfo& info);
     void Decode(const Napi::CallbackInfo& info);
     Napi::Value Flush(const Napi::CallbackInfo& info);
@@ -59,9 +55,7 @@ private:
     AVCodecContext* codecCtx_;
     const AVCodec* codec_;
     SwrContext* swrCtx_;
-
-    Napi::FunctionReference outputCallback_;
-    Napi::FunctionReference errorCallback_;
+    int inputFormat_ = -1;
 
     bool configured_;
     int sampleRate_;
@@ -76,8 +70,6 @@ public:
     ~AudioEncoderNative();
 
 private:
-    static Napi::FunctionReference constructor;
-
     void Configure(const Napi::CallbackInfo& info);
     void Encode(const Napi::CallbackInfo& info);
     Napi::Value Flush(const Napi::CallbackInfo& info);
@@ -90,13 +82,12 @@ private:
     AVCodecContext* codecCtx_;
     const AVCodec* codec_;
     SwrContext* swrCtx_;
-
-    Napi::FunctionReference outputCallback_;
-    Napi::FunctionReference errorCallback_;
+    int inputFormat_ = -1;
 
     bool configured_;
     int sampleRate_;
     int channels_;
+    int inputRate_ = 0, inputChannels_ = 0;
     int frameSize_;  // Samples per frame for AAC
 };
 

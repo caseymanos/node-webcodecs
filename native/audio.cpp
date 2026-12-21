@@ -1,10 +1,10 @@
+#include "env_state.h"
+#include "packet.h"
 #include "audio.h"
 #include <cstring>
 #include <vector>
 
 // ==================== AudioDataNative ====================
-
-Napi::FunctionReference AudioDataNative::constructor;
 
 Napi::Object AudioDataNative::Init(Napi::Env env, Napi::Object exports) {
     Napi::Function func = DefineClass(env, "AudioDataNative", {
@@ -13,8 +13,7 @@ Napi::Object AudioDataNative::Init(Napi::Env env, Napi::Object exports) {
         InstanceMethod("close", &AudioDataNative::Close),
     });
 
-    constructor = Napi::Persistent(func);
-    constructor.SuppressDestruct();
+    env.GetInstanceData<EnvState>()->audioConstructor = Napi::Persistent(func);
 
     exports.Set("AudioDataNative", func);
     return exports;
@@ -167,7 +166,7 @@ Napi::Value CreateAudioData(const Napi::CallbackInfo& info) {
         return env.Undefined();
     }
 
-    return AudioDataNative::constructor.New({
+    return env.GetInstanceData<EnvState>()->audioConstructor.New({
         info[0],  // buffer
         info[1],  // format
         info[2],  // sampleRate
@@ -179,8 +178,6 @@ Napi::Value CreateAudioData(const Napi::CallbackInfo& info) {
 
 // ==================== AudioDecoderNative ====================
 
-Napi::FunctionReference AudioDecoderNative::constructor;
-
 Napi::Object AudioDecoderNative::Init(Napi::Env env, Napi::Object exports) {
     Napi::Function func = DefineClass(env, "AudioDecoderNative", {
         InstanceMethod("configure", &AudioDecoderNative::Configure),
@@ -189,9 +186,6 @@ Napi::Object AudioDecoderNative::Init(Napi::Env env, Napi::Object exports) {
         InstanceMethod("reset", &AudioDecoderNative::Reset),
         InstanceMethod("close", &AudioDecoderNative::Close),
     });
-
-    constructor = Napi::Persistent(func);
-    constructor.SuppressDestruct();
 
     exports.Set("AudioDecoderNative", func);
     return exports;
@@ -214,8 +208,8 @@ AudioDecoderNative::AudioDecoderNative(const Napi::CallbackInfo& info)
     }
 
     // Store callbacks directly for synchronous operations
-    outputCallback_ = Napi::Persistent(info[0].As<Napi::Function>());
-    errorCallback_ = Napi::Persistent(info[1].As<Napi::Function>());
+    info.This().As<Napi::Object>().Set("output", info[0]);
+    info.This().As<Napi::Object>().Set("error", info[1]);
 }
 
 AudioDecoderNative::~AudioDecoderNative() {
@@ -228,6 +222,7 @@ AudioDecoderNative::~AudioDecoderNative() {
 }
 
 void AudioDecoderNative::Configure(const Napi::CallbackInfo& info) {
+    if (codecCtx_ || swrCtx_) Close(info);
     Napi::Env env = info.Env();
 
     if (!info[0].IsObject()) {
@@ -307,19 +302,20 @@ void AudioDecoderNative::Decode(const Napi::CallbackInfo& info) {
     int64_t duration = info[3].As<Napi::Number>().Int64Value();
 
     // Create packet
-    AVPacket* packet = av_packet_alloc();
-    packet->data = data.Data();
-    packet->size = data.Length();
+    auto packet = packetCopy(data.Data(), data.Length());
+    if (!packet) {
+        EmitError(env, "Failed to allocate packet");
+        return;
+    }
     packet->pts = timestamp;
     packet->dts = timestamp;
     packet->duration = duration;
 
-    int ret = avcodec_send_packet(codecCtx_, packet);
+    int ret = avcodec_send_packet(codecCtx_, packet.get());
     if (ret < 0) {
         char errBuf[256];
         av_strerror(ret, errBuf, sizeof(errBuf));
         EmitError(env, std::string("Decode error: ") + errBuf);
-        av_packet_free(&packet);
         return;
     }
 
@@ -340,7 +336,6 @@ void AudioDecoderNative::Decode(const Napi::CallbackInfo& info) {
     }
 
     av_frame_free(&frame);
-    av_packet_free(&packet);
 }
 
 void AudioDecoderNative::EmitData(Napi::Env env, AVFrame* frame, int64_t timestamp) {
@@ -348,40 +343,43 @@ void AudioDecoderNative::EmitData(Napi::Env env, AVFrame* frame, int64_t timesta
     int numChannels = frame->ch_layout.nb_channels;
     int numSamples = frame->nb_samples;
 
-    std::vector<float> outputData(numSamples * numChannels);
+    auto buffer = Napi::Float32Array::New(env, size_t(numSamples) * numChannels);
 
-    // Resample if needed
+    // Write directly into the final JS ArrayBuffer.
+    if (swrCtx_ && (inputFormat_ != frame->format || channels_ != numChannels ||
+                    sampleRate_ != frame->sample_rate)) swr_free(&swrCtx_);
     if (!swrCtx_) {
         AVChannelLayout outLayout;
         av_channel_layout_copy(&outLayout, &frame->ch_layout);
 
-        swr_alloc_set_opts2(&swrCtx_,
+        inputFormat_ = frame->format;
+        channels_ = numChannels;
+        sampleRate_ = frame->sample_rate;
+        int rc = swr_alloc_set_opts2(&swrCtx_,
             &outLayout, AV_SAMPLE_FMT_FLT, frame->sample_rate,
             &frame->ch_layout, (AVSampleFormat)frame->format, frame->sample_rate,
             0, nullptr);
 
         av_channel_layout_uninit(&outLayout);
 
-        if (swr_init(swrCtx_) < 0) {
+        if (rc < 0 || swr_init(swrCtx_) < 0) {
+            swr_free(&swrCtx_);
             EmitError(env, "Failed to initialize resampler");
             return;
         }
     }
 
-    uint8_t* outPtr = (uint8_t*)outputData.data();
+    uint8_t* outPtr = (uint8_t*)buffer.Data();
     int outSamples = swr_convert(swrCtx_,
         &outPtr, numSamples,
-        (const uint8_t**)frame->data, numSamples);
+        (const uint8_t**)frame->extended_data, numSamples);
 
     if (outSamples < 0) {
         EmitError(env, "Resampling failed");
         return;
     }
 
-    Napi::Float32Array buffer = Napi::Float32Array::New(env, outputData.size());
-    memcpy(buffer.Data(), outputData.data(), outputData.size() * sizeof(float));
-
-    outputCallback_.Value().Call({
+    Value().Get("output").As<Napi::Function>().Call({
         buffer,
         Napi::String::New(env, "f32"),
         Napi::Number::New(env, frame->sample_rate),
@@ -392,7 +390,7 @@ void AudioDecoderNative::EmitData(Napi::Env env, AVFrame* frame, int64_t timesta
 }
 
 void AudioDecoderNative::EmitError(Napi::Env env, const std::string& message) {
-    errorCallback_.Value().Call({ Napi::String::New(env, message) });
+    Value().Get("error").As<Napi::Function>().Call({ Napi::String::New(env, message) });
 }
 
 Napi::Value AudioDecoderNative::Flush(const Napi::CallbackInfo& info) {
@@ -408,6 +406,7 @@ Napi::Value AudioDecoderNative::Flush(const Napi::CallbackInfo& info) {
             av_frame_unref(frame);
         }
         av_frame_free(&frame);
+        avcodec_flush_buffers(codecCtx_);
     }
 
     Napi::Function callback = info[0].As<Napi::Function>();
@@ -438,8 +437,6 @@ void AudioDecoderNative::Close(const Napi::CallbackInfo& info) {
 
 // ==================== AudioEncoderNative ====================
 
-Napi::FunctionReference AudioEncoderNative::constructor;
-
 Napi::Object AudioEncoderNative::Init(Napi::Env env, Napi::Object exports) {
     Napi::Function func = DefineClass(env, "AudioEncoderNative", {
         InstanceMethod("configure", &AudioEncoderNative::Configure),
@@ -448,9 +445,6 @@ Napi::Object AudioEncoderNative::Init(Napi::Env env, Napi::Object exports) {
         InstanceMethod("reset", &AudioEncoderNative::Reset),
         InstanceMethod("close", &AudioEncoderNative::Close),
     });
-
-    constructor = Napi::Persistent(func);
-    constructor.SuppressDestruct();
 
     exports.Set("AudioEncoderNative", func);
     return exports;
@@ -474,8 +468,8 @@ AudioEncoderNative::AudioEncoderNative(const Napi::CallbackInfo& info)
     }
 
     // Store callbacks directly for synchronous operations
-    outputCallback_ = Napi::Persistent(info[0].As<Napi::Function>());
-    errorCallback_ = Napi::Persistent(info[1].As<Napi::Function>());
+    info.This().As<Napi::Object>().Set("output", info[0]);
+    info.This().As<Napi::Object>().Set("error", info[1]);
 }
 
 AudioEncoderNative::~AudioEncoderNative() {
@@ -488,6 +482,7 @@ AudioEncoderNative::~AudioEncoderNative() {
 }
 
 void AudioEncoderNative::Configure(const Napi::CallbackInfo& info) {
+    if (codecCtx_ || swrCtx_) Close(info);
     Napi::Env env = info.Env();
 
     if (!info[0].IsObject()) {
@@ -570,14 +565,30 @@ void AudioEncoderNative::Encode(const Napi::CallbackInfo& info) {
         return;
     }
 
-    Napi::Float32Array data = info[0].As<Napi::Float32Array>();
+    auto data = info[0].As<Napi::Buffer<uint8_t>>();
     std::string format = info[1].As<Napi::String>().Utf8Value();
     int sampleRate = info[2].As<Napi::Number>().Int32Value();
     int numberOfFrames = info[3].As<Napi::Number>().Int32Value();
     int numberOfChannels = info[4].As<Napi::Number>().Int32Value();
     int64_t timestamp = info[5].As<Napi::Number>().Int64Value();
 
-    // Setup frame
+    AVSampleFormat input = AV_SAMPLE_FMT_NONE;
+    if (format == "f32") input = AV_SAMPLE_FMT_FLT;
+    if (format == "f32-planar") input = AV_SAMPLE_FMT_FLTP;
+    if (format == "s16") input = AV_SAMPLE_FMT_S16;
+    if (format == "s16-planar") input = AV_SAMPLE_FMT_S16P;
+    if (format == "s32") input = AV_SAMPLE_FMT_S32;
+    if (format == "s32-planar") input = AV_SAMPLE_FMT_S32P;
+    if (format == "u8") input = AV_SAMPLE_FMT_U8;
+    if (format == "u8-planar") input = AV_SAMPLE_FMT_U8P;
+    int needed = av_samples_get_buffer_size(nullptr, numberOfChannels, numberOfFrames, input, 1);
+    if (needed < 0 || data.Length() < size_t(needed) || sampleRate <= 0) {
+        Napi::TypeError::New(env, "Invalid PCM buffer").ThrowAsJavaScriptException();
+        return;
+    }
+    if (swrCtx_ && (inputFormat_ != input || inputRate_ != sampleRate ||
+                    inputChannels_ != numberOfChannels)) swr_free(&swrCtx_);
+
     AVFrame* frame = av_frame_alloc();
     frame->format = codecCtx_->sample_fmt;
     frame->sample_rate = codecCtx_->sample_rate;
@@ -596,29 +607,37 @@ void AudioEncoderNative::Encode(const Napi::CallbackInfo& info) {
 
     // Convert input to encoder format
     if (!swrCtx_) {
+        inputFormat_ = input;
+        inputRate_ = sampleRate;
+        inputChannels_ = numberOfChannels;
         AVChannelLayout inLayout, outLayout;
         av_channel_layout_default(&inLayout, numberOfChannels);
         av_channel_layout_copy(&outLayout, &codecCtx_->ch_layout);
 
         int swrRet = swr_alloc_set_opts2(&swrCtx_,
             &outLayout, codecCtx_->sample_fmt, codecCtx_->sample_rate,
-            &inLayout, AV_SAMPLE_FMT_FLT, sampleRate,
+            &inLayout, input, sampleRate,
             0, nullptr);
 
         av_channel_layout_uninit(&inLayout);
         av_channel_layout_uninit(&outLayout);
 
         if (swrRet < 0 || swr_init(swrCtx_) < 0) {
+            swr_free(&swrCtx_);
             av_frame_free(&frame);
             EmitError(env, "Failed to initialize resampler");
             return;
         }
     }
 
-    const uint8_t* inPtr = (const uint8_t*)data.Data();
-    int outSamples = swr_convert(swrCtx_,
-        frame->data, frame->nb_samples,
-        &inPtr, numberOfFrames);
+    const uint8_t* single = data.Data();
+    std::vector<const uint8_t*> planes;
+    if (av_sample_fmt_is_planar(input)) {
+        const size_t stride = size_t(numberOfFrames) * av_get_bytes_per_sample(input);
+        for (int ch = 0; ch < numberOfChannels; ch++) planes.push_back(single + stride * ch);
+    }
+    int outSamples = swr_convert(swrCtx_, frame->extended_data, frame->nb_samples,
+        planes.empty() ? &single : planes.data(), numberOfFrames);
 
     if (outSamples < 0) {
         av_frame_free(&frame);
@@ -652,6 +671,7 @@ void AudioEncoderNative::Encode(const Napi::CallbackInfo& info) {
 
         EmitChunk(env, packet);
         av_packet_unref(packet);
+        if (!codecCtx_) break;
     }
     av_packet_free(&packet);
 }
@@ -707,7 +727,7 @@ void AudioEncoderNative::EmitChunk(Napi::Env env, AVPacket* packet) {
         timestampUs = 0;
     }
 
-    outputCallback_.Value().Call({
+    Value().Get("output").As<Napi::Function>().Call({
         buffer,
         Napi::Number::New(env, timestampUs),
         Napi::Number::New(env, packet->duration),
@@ -716,7 +736,7 @@ void AudioEncoderNative::EmitChunk(Napi::Env env, AVPacket* packet) {
 }
 
 void AudioEncoderNative::EmitError(Napi::Env env, const std::string& message) {
-    errorCallback_.Value().Call({ Napi::String::New(env, message) });
+    Value().Get("error").As<Napi::Function>().Call({ Napi::String::New(env, message) });
 }
 
 Napi::Value AudioEncoderNative::Flush(const Napi::CallbackInfo& info) {
@@ -730,6 +750,7 @@ Napi::Value AudioEncoderNative::Flush(const Napi::CallbackInfo& info) {
         while ((ret = avcodec_receive_packet(codecCtx_, packet)) >= 0) {
             EmitChunk(env, packet);
             av_packet_unref(packet);
+            if (!codecCtx_) break;
         }
         av_packet_free(&packet);
     }

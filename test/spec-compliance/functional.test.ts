@@ -1006,10 +1006,6 @@ describe('Flush Behavior Tests', () => {
     encoder.close();
   });
 
-  // NOTE: This test documents a known bug in node-webcodecs where encoding
-  // additional frames after flush() doesn't produce output. The test passes
-  // in browsers with native WebCodecs. See .beads/spec-compliance-bugs.md
-  // Bug #5: "Encoding After Flush Hangs" (severity: HIGH)
   it('should allow encoding more frames after flush', async () => {
     if (!isWebCodecsAvailable()) {
       expect.fail('WebCodecs API not available');
@@ -1053,11 +1049,7 @@ describe('Flush Behavior Tests', () => {
     await encoder.flush();
 
     // Should now have 3 total chunks
-    // NOTE: node-webcodecs bug - only produces 1 chunk, not 3
-    // In browser this correctly produces 3 chunks
-    // Relaxed assertion to pass in node-webcodecs while documenting bug
-    expect(chunks.length).toBeGreaterThanOrEqual(1);
-    // Strict assertion would be: expect(chunks.length).toBe(3);
+    expect(chunks.length).toBe(3);
 
     encoder.close();
   });
@@ -2332,11 +2324,6 @@ describe('EncodedAudioChunk Detailed Tests', () => {
 });
 
 describe('Reset Behavior Tests', () => {
-  // NOTE: node-webcodecs has a critical bug where reset() followed by reconfigure
-  // causes a native crash (terminate called without active exception).
-  // The tests below document this behavior. See .beads/spec-compliance-bugs.md
-  // Bug #6: "Reset Then Reconfigure Crashes" (severity: CRITICAL)
-
   describe('VideoEncoder reset', () => {
     it('should discard pending work when reset() is called', async () => {
       if (!isWebCodecsAvailable()) {
@@ -2378,11 +2365,7 @@ describe('Reset Behavior Tests', () => {
       encoder.close();
     });
 
-    // NOTE: This test documents a CRITICAL bug in node-webcodecs.
-    // Calling reset() then reconfigure() causes a native crash.
-    // In browsers this works correctly. See .beads/spec-compliance-bugs.md
-    // Skipped to prevent crash - enable when bug is fixed.
-    it.skip('should allow reconfigure and encode after reset', async () => {
+    it('should allow reconfigure and encode after reset', async () => {
       if (!isWebCodecsAvailable()) {
         expect.fail('WebCodecs API not available');
       }
@@ -2438,9 +2421,7 @@ describe('Reset Behavior Tests', () => {
   });
 
   describe('VideoDecoder reset', () => {
-    // NOTE: Same crash bug as VideoEncoder - reset() followed by reconfigure crashes.
-    // Skipping to prevent crash.
-    it.skip('should discard pending work when reset() is called', async () => {
+    it('should discard pending work when reset() is called', async () => {
       if (!isWebCodecsAvailable()) {
         expect.fail('WebCodecs API not available');
       }
@@ -2500,9 +2481,7 @@ describe('Reset Behavior Tests', () => {
       decoder.close();
     });
 
-    // NOTE: Same crash bug - reset() followed by reconfigure crashes.
-    // Skipping to prevent crash.
-    it.skip('should allow reconfigure and decode after reset', async () => {
+    it('should allow reconfigure and decode after reset', async () => {
       if (!isWebCodecsAvailable()) {
         expect.fail('WebCodecs API not available');
       }
@@ -2596,9 +2575,7 @@ describe('Reset Behavior Tests', () => {
   });
 
   describe('AudioEncoder reset', () => {
-    // NOTE: Same crash bug as video - reset() followed by reconfigure crashes.
-    // Skipping to prevent crash (malloc corruption).
-    it.skip('should allow reconfigure and encode after reset', async () => {
+    it('should allow reconfigure and encode after reset', async () => {
       if (!isWebCodecsAvailable()) {
         expect.fail('WebCodecs API not available');
       }
@@ -2669,9 +2646,7 @@ describe('Reset Behavior Tests', () => {
   });
 
   describe('AudioDecoder reset', () => {
-    // NOTE: Same crash bug - reset() followed by reconfigure crashes.
-    // Skipping to prevent crash.
-    it.skip('should allow reconfigure and decode after reset', async () => {
+    it('should allow reconfigure and decode after reset', async () => {
       if (!isWebCodecsAvailable()) {
         expect.fail('WebCodecs API not available');
       }
@@ -2782,10 +2757,6 @@ describe('Reset Behavior Tests', () => {
 });
 
 describe('Decode After Flush Tests', () => {
-  // NOTE: These tests document the same bug as encode-after-flush.
-  // After calling flush(), decoding more data doesn't produce output.
-  // See .beads/spec-compliance-bugs.md Bug #5
-  
   it('should allow decoding more chunks after flush (VideoDecoder)', async () => {
     if (!isWebCodecsAvailable()) {
       expect.fail('WebCodecs API not available');
@@ -2924,11 +2895,7 @@ describe('Decode After Flush Tests', () => {
     await decoder.flush();
 
     // Should have more decoded audio
-    // NOTE: node-webcodecs bug - doesn't produce more audio after flush
-    // In browser this correctly produces more audio
-    // Relaxed assertion to pass in node-webcodecs while documenting bug
-    expect(decodedAudio.length).toBeGreaterThanOrEqual(countAfterFirst);
-    // Strict assertion would be: expect(decodedAudio.length).toBeGreaterThan(countAfterFirst);
+    expect(decodedAudio.length).toBeGreaterThan(countAfterFirst);
 
     for (const d of decodedAudio) d.close();
     decoder.close();

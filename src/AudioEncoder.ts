@@ -3,6 +3,7 @@
  * Implements the W3C WebCodecs AudioEncoder interface
  */
 
+import { owned, readBytes } from './buffers';
 import { AudioData } from './AudioData';
 import { EncodedAudioChunk } from './EncodedAudioChunk';
 import { isAudioCodecSupported, getFFmpegAudioCodec } from './codec-registry';
@@ -42,6 +43,8 @@ import { native } from './native';
 
 export class AudioEncoder {
   private _native: any;
+  private _generation = 0;
+  private _drained = false;
   private _state: CodecState = 'unconfigured';
   private _outputCallback: (chunk: EncodedAudioChunk, metadata?: AudioEncoderOutputMetadata) => void;
   private _errorCallback: (error: DOMException) => void;
@@ -180,8 +183,11 @@ export class AudioEncoder {
 
     if (config.bitrate) codecParams.bitrate = config.bitrate;
 
+    this._generation++;
+    this._encodeQueueSize = 0;
     this._native.configure(codecParams);
-    this._config = config;
+    this._config = { ...config };
+    this._drained = false;
     this._state = 'configured';
     this._sentDecoderConfig = false;
   }
@@ -191,15 +197,13 @@ export class AudioEncoder {
       throw new DOMException('Encoder is not configured', 'InvalidStateError');
     }
 
-    // Get audio data buffer
-    const bufferSize = data.allocationSize({ planeIndex: 0 });
-    const buffer = new ArrayBuffer(bufferSize);
-    data.copyTo(buffer, { planeIndex: 0 });
+    if (this._drained) this.configure(this._config!);
+    const buffer = data[readBytes]();
 
     this._encodeQueueSize++;
     this._pendingCallbacks++;
     this._native.encode(
-      new Float32Array(buffer),
+      buffer,
       data.format,
       data.sampleRate,
       data.numberOfFrames,
@@ -209,8 +213,10 @@ export class AudioEncoder {
 
     // Per WebCodecs spec, dequeue fires when input is consumed from queue
     // Use setImmediate to ensure encodeQueueSize > 0 when encode() returns
+    const generation = this._generation;
     setImmediate(() => {
       this._pendingCallbacks--;
+      if (generation !== this._generation) return;
       this._encodeQueueSize = Math.max(0, this._encodeQueueSize - 1);
       this._dispatchEvent('dequeue');
     });
@@ -222,6 +228,7 @@ export class AudioEncoder {
     }
 
     return new Promise((resolve, reject) => {
+      this._drained = true;
       this._native.flush(async (err: Error | null) => {
         if (err) {
           reject(new DOMException(err.message, 'EncodingError'));
@@ -242,7 +249,8 @@ export class AudioEncoder {
     }
 
     if (this._native) {
-      this._native.reset();
+      this._generation++;
+      this._native.close();
     }
     this._encodeQueueSize = 0;
     this._state = 'unconfigured';
@@ -251,6 +259,7 @@ export class AudioEncoder {
   }
 
   close(): void {
+    this._generation++;
     if (this._state === 'closed') return;
 
     if (this._native) {
@@ -269,6 +278,7 @@ export class AudioEncoder {
       timestamp,
       duration: duration > 0 ? duration : undefined,
       data,
+      ...{ [owned]: true },
     });
 
     let metadata: AudioEncoderOutputMetadata | undefined;

@@ -12,13 +12,16 @@ const root = path.join(__dirname, '..');
 const force = process.env.NODE_WEBCODECS_FORCE;
 
 function tryDynamic() {
-  require(require('node-gyp-build').path(root));
-  return true;
+  return require(require('node-gyp-build').path(root)).bindingApi === 2;
+}
+
+function tryMacFFmpeg8() {
+  return process.platform === 'darwin' && process.arch === 'arm64' &&
+    require(path.join(root, 'prebuilds', 'ffmpeg8', 'darwin-arm64', 'node-webcodecs.node')).bindingApi === 2;
 }
 
 function tryStatic() {
-  require(`@node-webcodecs/static-${process.platform}-${process.arch}`);
-  return true;
+  return require(`@node-webcodecs/static-${process.platform}-${process.arch}`).bindingApi === 2;
 }
 
 function ok(fn) {
@@ -31,7 +34,7 @@ if (force === 'source') {
   if (ok(tryStatic)) process.exit(0);
   console.error('node-webcodecs: NODE_WEBCODECS_FORCE=static but no static package loadable');
   process.exit(1);
-} else if (ok(tryDynamic) || (!force && ok(tryStatic))) {
+} else if (ok(tryDynamic) || ok(tryMacFFmpeg8) || (!force && ok(tryStatic))) {
   process.exit(0);
 }
 

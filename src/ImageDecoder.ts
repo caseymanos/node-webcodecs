@@ -131,7 +131,7 @@ export class ImageDecoder {
         offset += chunk.length;
       }
 
-      this._initNative(Buffer.from(fullData));
+      this._initNative(Buffer.from(fullData.buffer));
     } catch (error) {
       this._completedReject(error instanceof Error ? error : new Error(String(error)));
     }
@@ -191,18 +191,24 @@ export class ImageDecoder {
       throw new DOMException('Image data is not complete', 'InvalidStateError');
     }
 
+    const index = options?.frameIndex ?? 0;
+    if (!Number.isSafeInteger(index) || index < 0 || index > 0xffffffff) {
+      throw new RangeError('Invalid image frame index');
+    }
     try {
-      const result = this._native.decode(options?.frameIndex ?? 0);
+      const result = this._native.decode(index);
 
       // The native decode returns an object with image (native VideoFrameNative) and complete
       // We need to wrap the native frame in a VideoFrame
-      const videoFrame = new VideoFrame(result.image);
+      const videoFrame = VideoFrame._adopt(result.image, result.timestamp ?? 0, result.duration);
 
       return {
         image: videoFrame,
         complete: result.complete,
       };
     } catch (e: any) {
+      // Native errors may be created in a different realm (e.g. a test VM).
+      if (e?.name === 'RangeError') throw new RangeError(e.message);
       throw new DOMException(e.message || 'Failed to decode image', 'EncodingError');
     }
   }
