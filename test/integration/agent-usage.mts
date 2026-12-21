@@ -11,6 +11,12 @@ declare const decoded: VideoFrame;
 declare const frames: AsyncIterable<StreamItem>;
 declare const track: InputVideoTrack;
 const sink = await exactSink(track);
+const sample = await sink.getSample(0);
+if (sample) {
+  const frame: VideoFrame = sample.toVideoFrame();
+  frame.close();
+  sample.close();
+}
 sink.close();
 const agent = createAgent({ directory: 'private-trace', maxWidth: 640 });
 const screen = playwrightScreen(page, {

@@ -56,6 +56,17 @@ try {
     assert.equal(typeof VideoFrame,'function');
     assert.equal(typeof createAgent,'function');
   `]);
+  // Compile an existing side-effect import in isolation. Neither the root
+  // package nor this import should require the optional peer's ambient types.
+  writeFileSync(join(dir, 'legacy.mts'), `
+    import 'node-webcodecs/mediabunny';
+    import type { VideoFrame } from 'node-webcodecs';
+    declare const frame: VideoFrame;
+    frame.close();
+  `);
+  run(process.execPath, [require.resolve('typescript/bin/tsc'), '--noEmit', '--strict',
+    '--module', 'nodenext', '--target', 'es2022', '--lib', 'es2022,dom,dom.iterable',
+    '--types', 'node', '--typeRoots', resolve('node_modules/@types'), 'legacy.mts']);
   run(join(dir,'node_modules','.bin','webcodecs-replay'), ['--from-log',
     join(dir, 'node_modules/node-webcodecs/examples/agent-sdk/sample/actions.jsonl'), join(dir,'demo'), '--tests']);
   run(process.execPath, ['--test',join(dir,'demo/review/001.test.cjs')]);
