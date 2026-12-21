@@ -176,7 +176,7 @@ void VideoDecoderAsync::Decode(const Napi::CallbackInfo& info) {
 }
 
 Napi::Value VideoDecoderAsync::Flush(const Napi::CallbackInfo& info) {
-    if (configured_) worker_.submit({});
+    worker_.flush(info, configured_);
     return info.Env().Undefined();
 }
 

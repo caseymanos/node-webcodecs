@@ -42,6 +42,10 @@ class CodecWorker {
         napi_ref owner = nullptr;
         napi_threadsafe_function fn = nullptr;
         size_t pending = 0;
+        // The 1.3 native entry points took two arguments and flush(callback).
+        // Only the JS thread owns references, even during shutdown.
+        bool legacy = false;
+        std::queue<napi_ref> flushCallbacks;
     };
     Channel* channel_ = nullptr;
     napi_env env_ = nullptr;
@@ -98,6 +102,16 @@ class CodecWorker {
             napi_unref_threadsafe_function(raw, c->fn);
             napi_reference_unref(raw, c->owner, nullptr);
         }
+        if (c->legacy) {
+            if (!batch->flush || c->flushCallbacks.empty()) return;
+            auto ref = c->flushCallbacks.front();
+            c->flushCallbacks.pop();
+            auto status = napi_get_reference_value(raw, ref, &callback);
+            napi_delete_reference(raw, ref);
+            if (status == napi_ok && callback && napi_get_null(raw, &arg) == napi_ok)
+                napi_call_function(raw, receiver, callback, 1, &arg, nullptr);
+            return;
+        }
         if (napi_get_named_property(raw, owner, "complete", &callback) == napi_ok &&
             napi_get_boolean(raw, batch->flush, &arg) == napi_ok)
             napi_call_function(raw, receiver, callback, 1, &arg, nullptr);
@@ -108,8 +122,9 @@ public:
 
     void init(const Napi::CallbackInfo& info) {
         auto env = info.Env();
-        if (info.Length() < 3 || !info[0].IsFunction() || !info[1].IsFunction() || !info[2].IsFunction()) {
-            Napi::TypeError::New(env, "Expected output, error and completion callbacks").ThrowAsJavaScriptException();
+        if (info.Length() < 2 || !info[0].IsFunction() || !info[1].IsFunction() ||
+            (info.Length() >= 3 && !info[2].IsFunction())) {
+            Napi::TypeError::New(env, "Expected output, error and optional completion callbacks").ThrowAsJavaScriptException();
             return;
         }
         // Keep callbacks on the JS object. A native strong reference to the
@@ -117,8 +132,9 @@ public:
         auto owner = info.This().As<Napi::Object>();
         owner.Set("output", info[0]);
         owner.Set("error", info[1]);
-        owner.Set("complete", info[2]);
         auto c = std::make_unique<Channel>();
+        c->legacy = info.Length() == 2;
+        if (!c->legacy) owner.Set("complete", info[2]);
         env_ = env;
         auto name = Napi::String::New(env, "WebCodecsCompletion");
         auto rc = napi_create_threadsafe_function(env, nullptr, nullptr, name, 0, 1,
@@ -170,6 +186,27 @@ public:
         wake_.notify_one();
     }
 
+    void flush(const Napi::CallbackInfo& info, bool configured) {
+        auto env = info.Env();
+        if (!configured || !channel_) {
+            if (info[0].IsFunction()) info[0].As<Napi::Function>().Call({env.Null()});
+            return;
+        }
+        if (channel_->legacy) {
+            if (!info[0].IsFunction()) {
+                Napi::TypeError::New(env, "Expected a flush callback").ThrowAsJavaScriptException();
+                return;
+            }
+            napi_ref ref;
+            if (napi_create_reference(env, info[0], 1, &ref) != napi_ok) {
+                Napi::Error::New(env, "Failed to retain flush callback").ThrowAsJavaScriptException();
+                return;
+            }
+            channel_->flushCallbacks.push(ref);
+        }
+        submit({});
+    }
+
     void stop(bool teardown = false) {
         if (!channel_) return;
         if (!teardown) napi_remove_env_cleanup_hook(env_, cleanup, this);
@@ -180,6 +217,10 @@ public:
         wake_.notify_one();
         if (worker_.joinable()) worker_.join();
         while (!jobs_.empty()) jobs_.pop();
+        while (!channel_->flushCallbacks.empty()) {
+            napi_delete_reference(env_, channel_->flushCallbacks.front());
+            channel_->flushCallbacks.pop();
+        }
         napi_delete_reference(env_, channel_->owner);
         channel_->owner = nullptr;
         napi_release_threadsafe_function(channel_->fn, napi_tsfn_release);
