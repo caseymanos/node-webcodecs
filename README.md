@@ -533,6 +533,8 @@ frame.clone();
 frame.close();
 ```
 
+The 1.x decoder keeps the existing `I420` view for 10-bit 4:2:0 video. To read the original 10-bit planes, pass `{ format: 'I420P10' }` to **both** `allocationSize` and `copyTo`. Each sample occupies two bytes, little-endian. Constructing a raw frame with `format: 'I420P10'` opts into that format by default. TypeScript callers can keep using the original `VideoPixelFormat` union for ordinary frames.
+
 ### AudioData
 
 ```typescript

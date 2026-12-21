@@ -719,7 +719,9 @@ export class VideoEncoder {
    * }
    * ```
    */
-  encode(frame: VideoFrame, options?: VideoEncoderEncodeOptions): void {
+  encode(frame: VideoFrame<'I420P10'>, options?: VideoEncoderEncodeOptions): void;
+  encode(frame: VideoFrame, options?: VideoEncoderEncodeOptions): void;
+  encode(frame: VideoFrame<'I420P10'>, options?: VideoEncoderEncodeOptions): void {
     if (this._state !== 'configured') {
       throw new DOMException('Encoder is not configured', 'InvalidStateError');
     }

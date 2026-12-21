@@ -8,7 +8,6 @@ import { BufferSource, DOMRectReadOnly, DOMException } from './types';
 
 export type VideoPixelFormat =
   | 'I420'
-  | 'I420P10'
   | 'I420A'
   | 'I422'
   | 'I444'
@@ -61,12 +60,18 @@ export interface VideoFrameCopyToOptions {
 import { native, getNativeVariant } from './native';
 import { view } from './buffers';
 
-export class VideoFrame {
+// Keep 1.x's exhaustive VideoPixelFormat and the default decoder view stable.
+// A raw 10-bit constructor opts into the extra format without widening the
+// return type of format for existing users.
+type Raw10Init<F extends 'I420P10'> = Omit<VideoFrameBufferInit, 'format'> & { format: F };
+type Copy10 = Omit<VideoFrameCopyToOptions, 'format'> & { format: 'I420P10' };
+
+export class VideoFrame<Extra extends 'I420P10' = never> {
   private _native: any;
   private _closed: boolean = false;
   private _buffer: Uint8Array | null = null;
 
-  private _format: VideoPixelFormat | null;
+  private _format: VideoPixelFormat | Extra | null;
   private _codedWidth: number;
   private _codedHeight: number;
   private _displayWidth: number;
@@ -78,7 +83,7 @@ export class VideoFrame {
 
   // Per WebCodecs spec, after close() these should return null/0
   // Note: timestamp is preserved after close per spec
-  get format(): VideoPixelFormat | null {
+  get format(): VideoPixelFormat | Extra | null {
     return this._closed ? null : this._format;
   }
   get codedWidth(): number {
@@ -107,8 +112,9 @@ export class VideoFrame {
   }
 
   constructor(data: BufferSource, init: VideoFrameBufferInit);
-  constructor(image: VideoFrame, init?: VideoFrameInit);
-  constructor(dataOrImage: BufferSource | VideoFrame, init?: VideoFrameInit | VideoFrameBufferInit) {
+  constructor(data: BufferSource, init: Raw10Init<Extra>);
+  constructor(image: VideoFrame<Extra>, init?: VideoFrameInit);
+  constructor(dataOrImage: BufferSource | VideoFrame<Extra>, init?: VideoFrameInit | VideoFrameBufferInit | Raw10Init<Extra>) {
     if (dataOrImage instanceof VideoFrame) {
       // Clone from existing frame
       if (dataOrImage._closed) {
@@ -128,7 +134,7 @@ export class VideoFrame {
       this._visibleRect = dataOrImage._visibleRect;
     } else {
       // Create from buffer
-      const bufferInit = init as VideoFrameBufferInit;
+      const bufferInit = init as VideoFrameBufferInit | Raw10Init<Extra>;
       if (!bufferInit?.format || !bufferInit.codedWidth || !bufferInit.codedHeight) {
         throw new TypeError('format, codedWidth, and codedHeight are required');
       }
@@ -188,7 +194,8 @@ export class VideoFrame {
     frame._native = nativeFrame;
     frame._buffer = null;
     frame._closed = false;
-    frame._format = nativeFrame.format || 'RGBA';
+    const format = nativeFrame.format;
+    frame._format = format === 'I420P10' ? 'I420' : format || 'RGBA';
     frame._codedWidth = nativeFrame.width;
     frame._codedHeight = nativeFrame.height;
     frame._displayWidth = frame._codedWidth;
@@ -211,13 +218,13 @@ export class VideoFrame {
    */
   _scale(width: number, height: number, crop?: {
     left: number; top: number; width: number; height: number;
-  }): VideoFrame {
+  }): VideoFrame<Extra> {
     this._assertNotClosed();
     if (!this._native) {
       throw new DOMException('No native frame to scale', 'InvalidStateError');
     }
     if (!crop && width === this.codedWidth && height === this.codedHeight) return this.clone();
-    const scaled = VideoFrame._adopt(
+    const scaled: VideoFrame<Extra> = VideoFrame._adopt(
       crop ? this._native.scale(width, height, crop.left, crop.top, crop.width, crop.height)
         : this._native.scale(width, height),
       this._timestamp,
@@ -239,7 +246,9 @@ export class VideoFrame {
   /**
    * Calculate the size in bytes needed to hold the frame data
    */
-  allocationSize(options?: VideoFrameCopyToOptions): number {
+  allocationSize(options: Copy10): number;
+  allocationSize(options?: VideoFrameCopyToOptions): number;
+  allocationSize(options?: VideoFrameCopyToOptions | Copy10): number {
     this._assertNotClosed();
 
     // Calculate size based on target format and dimensions
@@ -250,7 +259,7 @@ export class VideoFrame {
     return this._calculateFormatSize(targetFormat, width, height);
   }
 
-  private _calculateFormatSize(format: VideoPixelFormat | null, width: number, height: number): number {
+  private _calculateFormatSize(format: VideoPixelFormat | 'I420P10' | null, width: number, height: number): number {
     switch (format) {
       case 'RGBA':
       case 'RGBX':
@@ -276,14 +285,18 @@ export class VideoFrame {
   /**
    * Copy the frame data to a destination buffer
    */
-  async copyTo(destination: BufferSource, options?: VideoFrameCopyToOptions): Promise<PlaneLayout[]> {
+  copyTo(destination: BufferSource, options: Copy10): Promise<PlaneLayout[]>;
+  copyTo(destination: BufferSource, options?: VideoFrameCopyToOptions): Promise<PlaneLayout[]>;
+  async copyTo(destination: BufferSource, options?: VideoFrameCopyToOptions | Copy10): Promise<PlaneLayout[]> {
     this._assertNotClosed();
 
     const dest = view(destination);
     if (this._native) {
-      // Unmapped decoder formats (e.g. RGB24 PNG) have an RGBA public view.
-      this._native.copyTo(dest, this._format === 'RGBA' && !options?.format
-        ? { ...options, format: 'RGBA' } : options);
+      // Honor the public view even if the storage is e.g. RGB24 or 10-bit.
+      // Passing I420 explicitly also preserves full-range JPEG samples.
+      const viewFormat = this._format === 'RGBA' || this._format === 'I420';
+      this._native.copyTo(dest, viewFormat && !options?.format
+        ? { ...options, format: this._format } : options);
     } else if (this._buffer) {
       // Copy from stored buffer
       const size = Math.min(dest.byteLength, this._buffer.byteLength);
@@ -297,7 +310,7 @@ export class VideoFrame {
   /**
    * Create a clone of this frame
    */
-  clone(): VideoFrame {
+  clone(): VideoFrame<Extra> {
     this._assertNotClosed();
     return new VideoFrame(this);
   }
@@ -322,7 +335,7 @@ export class VideoFrame {
     }
   }
 
-  private _getPlaneLayouts(options?: VideoFrameCopyToOptions): PlaneLayout[] {
+  private _getPlaneLayouts(options?: VideoFrameCopyToOptions | Copy10): PlaneLayout[] {
     const width = options?.rect?.width ?? this.codedWidth;
     const height = options?.rect?.height ?? this.codedHeight;
     const targetFormat = options?.format ?? this.format;

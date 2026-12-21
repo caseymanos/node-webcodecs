@@ -6,6 +6,7 @@
 - Optional `node-webcodecs/agents` and `node-webcodecs/agents/playwright` entry points, plus the `webcodecs-replay` command for local screenshot histories.
 - `exactSink` for seeking opaque H.264 and VP9 video through Mediabunny, with tests for both module loaders.
 - Intel Mac prebuilds for FFmpeg 8. Apple Silicon includes dynamic bindings for Homebrew FFmpeg 8 and 9.
+- Opt-in `I420P10` buffer input and copying, retaining the 1.x `VideoPixelFormat` union and default I420 decoder view.
 - Indexed GIF decoding, including partial frame composition, seeks, resets and frame timing.
 
 ### Changed

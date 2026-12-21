@@ -61,8 +61,18 @@ try {
   // package nor this import should require the optional peer's ambient types.
   writeFileSync(join(dir, 'legacy.mts'), `
     import 'node-webcodecs/mediabunny';
-    import type { VideoFrame } from 'node-webcodecs';
+    import { VideoFrame, type VideoPixelFormat, type VideoEncoder } from 'node-webcodecs';
     declare const frame: VideoFrame;
+    declare const encoder: VideoEncoder;
+    const formats: Record<VideoPixelFormat, number> = {
+      I420:1, I420A:1, I422:1, I444:1, NV12:1, RGBA:1, RGBX:1, BGRA:1, BGRX:1,
+    };
+    if (frame.format) console.log(formats[frame.format]);
+    const init = {codedWidth:2, codedHeight:2, timestamp:0};
+    const rgba: VideoFrame = new VideoFrame(new Uint8Array(16), { ...init, format:'RGBA' });
+    const ten = new VideoFrame(new Uint8Array(12), { ...init, format:'I420P10' });
+    if (ten.format === 'I420P10') encoder.encode(ten.clone());
+    encoder.encode(rgba);
     frame.close();
   `);
   run(process.execPath, [require.resolve('typescript/bin/tsc'), '--noEmit', '--strict',

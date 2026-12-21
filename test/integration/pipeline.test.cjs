@@ -64,6 +64,32 @@ test('odd plane layouts, alpha, 10-bit and input snapshots', async () => {
     copy.close();
   }
 });
+test('decoded 10-bit frames keep the 1.x I420 view and allow a lossless 10-bit copy', async () => {
+  const w = 32, h = 16;
+  const planes = new Uint16Array(w * h * 3 / 2);
+  planes.fill(320, 0, w * h);
+  planes.fill(512, w * h);
+  const raw = new VideoFrame(planes, {
+    format: 'I420P10', codedWidth: w, codedHeight: h, timestamp: 42,
+  });
+  const decoded = VideoFrame._adopt(raw._getNative().clone(), 42);
+  try {
+    assert.equal(raw.format, 'I420P10');
+    assert.equal(decoded.format, 'I420');
+    assert.equal(decoded.allocationSize(), planes.length);
+    const out8 = new Uint8Array(planes.length);
+    await decoded.copyTo(out8);
+    assert.equal(out8[2], 80);
+    assert.equal(out8[w * h], 128);
+    const opt = { format: 'I420P10' };
+    const out10 = new Uint8Array(decoded.allocationSize(opt));
+    await decoded.copyTo(out10, opt);
+    assert.deepEqual(out10, new Uint8Array(planes.buffer));
+  } finally {
+    decoded.close();
+    raw.close();
+  }
+});
 test('subview packet snapshots and writable destination bounds', () => {
   const b = Buffer.from([0, 1, 2, 3]);
   const chunk = new EncodedVideoChunk({ type: 'key', timestamp: 0, data: b.subarray(1, 3) });
