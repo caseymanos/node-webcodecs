@@ -58,7 +58,7 @@ Open `stale-target.html` or `wrong-draft.html` directly. Each is a single file w
 
 ## Pick the smallest integration
 
-The package needs the native bindings. Use this built checkout or its local tarball until a release includes the SDK. Existing users of the root WebCodecs API need no new peer dependencies.
+Install `node-webcodecs@^1.4.0` or build the checkout. The root WebCodecs API needs no new peer dependencies. Use Sharp 0.33+ for image transforms and Playwright 1.49+ for browser capture.
 
 | Input or task | Additional packages |
 | --- | --- |

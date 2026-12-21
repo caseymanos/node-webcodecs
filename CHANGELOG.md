@@ -1,9 +1,21 @@
 # Changelog
 
-## [1.3.1] - 2026-07-18
+## [1.4.0] - 2026-12-21
+
+### Added
+- Optional `node-webcodecs/agents` and `node-webcodecs/agents/playwright` entry points, plus the `webcodecs-replay` command for local screenshot histories.
+- `exactSink` for seeking opaque H.264 and VP9 video through Mediabunny, with tests for both module loaders.
+- Indexed GIF decoding, including partial frame composition, seeks, resets and frame timing.
+
+### Changed
+- Video workers deliver output and completion events in order. Queue sizes reflect work completed, and pending video flushes reject with `AbortError` on reset or close.
+- The native binding and JavaScript wrapper are versioned together. Deploy the new binaries with the wrapper if using custom packaging.
+- Reuse scaling contexts and avoid redundant copies in the frame, audio and packet paths. The core entry points and required dependencies are unchanged.
 
 ### Fixed
-- Intermittent crash at process exit (SIGSEGV/SIGABRT during teardown). Each codec instance registered an env cleanup hook pointing into itself and never removed it; instances collected during the process's lifetime left dangling hooks that corrupted Node's cleanup queue when run at exit. One process-level flag now serves all instances, and codec objects are pinned while work is in flight so queued completion callbacks can never outlive them. Also the likely cause of the ubuntu CI flake since v1.2.0 and the FFmpeg-7.x static-build aborts.
+- Preserve each picture’s timestamp and duration through H.264 and HEVC reordering and draining. Thanks to [Ramadan](https://github.com/caseymanos/node-webcodecs/pull/6) for the regression tests and fixtures.
+- Support further input after encoding flush, codec reset and reconfiguration, and full-range I420 copies.
+- Fix an intermittent exit crash by releasing native cleanup hooks and keeping codecs alive while work is pending. This includes the July fix previously listed under an unpublished 1.3.1 heading.
 
 ## [1.3.0] - 2026-07-15
 

@@ -3,16 +3,16 @@
 Native WebCodecs API implementation for Node.js, using FFmpeg for encoding and decoding.
 
 [![npm version](https://badge.fury.io/js/node-webcodecs.svg)](https://www.npmjs.com/package/node-webcodecs)
-[![vjeux harness](https://img.shields.io/badge/vjeux%20harness-84%2F84%20passing-brightgreen)](https://github.com/vjeux/webcodecs-harness)
+[![CI](https://github.com/caseymanos/node-webcodecs/actions/workflows/ci.yml/badge.svg)](https://github.com/caseymanos/node-webcodecs/actions/workflows/ci.yml)
 
 ## Features
 
-- **W3C WebCodecs API compatible** - Same API as the browser WebCodecs
-- **Non-blocking async encoding/decoding** - Worker thread pool keeps the event loop responsive
+- **WebCodecs API** for Node.js with browser-style frames, chunks, encoders and decoders
+- **Async video encoding and decoding** use dedicated codec threads by default
 - **Hardware acceleration** - VideoToolbox (macOS), NVENC (NVIDIA), QSV (Intel), VAAPI (Linux)
 - **Video codecs**: H.264/AVC, H.265/HEVC, VP8, VP9, AV1
 - **Audio codecs**: AAC, Opus, FLAC, MP3
-- **ImageDecoder** - Decode JPEG, PNG, GIF, WebP, BMP images with ReadableStream support
+- **ImageDecoder** reads JPEG, PNG, GIF, WebP and BMP, including indexed access to animated GIFs
 - **Native codec probing** - `isConfigSupported` actually tests codec availability
 - **HDR support** - BT.2020, PQ (HDR10), HLG color spaces
 - **Alpha channel** - VP8/VP9 with transparency (`alpha: 'keep'`)
@@ -23,6 +23,12 @@ Native WebCodecs API implementation for Node.js, using FFmpeg for encoding and d
 - **Backpressure support** - `encodeQueueSize`, `decodeQueueSize`, and `dequeue` events
 - **TypeScript support** - Full type definitions included
 - **[Agent SDK](examples/agent-sdk/README.md)** preserves model inputs, verifies click targets, and turns recorded failures into offline or Playwright regressions.
+
+## Upgrading from 1.3
+
+Install `node-webcodecs@^1.4.0` in the usual way. The root entry point, registration, Mediabunny integration, deep imports and Node.js 18 minimum remain available. The optional agent helpers load through separate imports. The core package needs neither Sharp nor Playwright. For those helpers, use Sharp 0.33+ and Playwright 1.49+ where indicated in the [guide](examples/agent-sdk/README.md).
+
+Install the matching binary with the JavaScript wrapper. If you distribute native files yourself, refresh them together. The worker protocol changed internally. `flush()` now waits for queued video output, and the timestamps on reordered pictures follow the decoded picture. A reset or close cancels pending video flushes with an `AbortError`. Use `await codec.flush()` before closing to preserve output.
 
 ## Requirements
 
@@ -174,8 +180,6 @@ const decoder = new ImageDecoder({
 
 await decoder.completed;
 
-console.log(`Image: ${decoder.tracks.selectedTrack.frameCount} frame(s)`);
-
 const result = await decoder.decode({ frameIndex: 0 });
 const frame = result.image;
 
@@ -183,6 +187,8 @@ console.log(`Decoded: ${frame.codedWidth}x${frame.codedHeight}`);
 frame.close();
 decoder.close();
 ```
+
+For an animated GIF, call `decoder.decode({ frameIndex: n })` in presentation order for best performance. Backward seeks rebuild the canvas. Timestamps and declared frame delays use microseconds. Close each returned image. A GIF index past the last picture rejects with `RangeError`.
 
 ### Advanced Encoding Options
 

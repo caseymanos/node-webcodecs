@@ -1,6 +1,6 @@
 {
   "name": "node-webcodecs",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "Native WebCodecs API implementation for Node.js using FFmpeg",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -168,8 +168,8 @@
   },
   "peerDependencies": {
     "mediabunny": ">=1.0.0",
-    "playwright": ">=1.49.0",
-    "sharp": ">=0.33.0"
+    "playwright": "*",
+    "sharp": "*"
   },
   "peerDependenciesMeta": {
     "mediabunny": {
