@@ -6,7 +6,7 @@ export default defineConfig({
     include: ['test/spec-compliance/**/*.test.ts'],
     browser: {
       enabled: true,
-      provider: playwright(),
+      provider: playwright({ launchOptions: { executablePath: process.env.CHROME || undefined } }),
       instances: [
         { browser: 'chromium' }
       ]

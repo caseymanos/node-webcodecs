@@ -6,54 +6,54 @@
  */
 
 // Core frame types
-export { VideoFrame, VideoFrameInit, VideoFrameBufferInit, VideoPixelFormat, PlaneLayout, VideoFrameCopyToOptions } from './VideoFrame';
-export { AudioData, AudioDataInit, AudioDataCopyToOptions, AudioSampleFormat } from './AudioData';
+export { VideoFrame, type VideoFrameInit, type VideoFrameBufferInit, type VideoPixelFormat, type PlaneLayout, type VideoFrameCopyToOptions } from './VideoFrame';
+export { AudioData, type AudioDataInit, type AudioDataCopyToOptions, type AudioSampleFormat } from './AudioData';
 
 // Encoded chunk types
-export { EncodedVideoChunk, EncodedVideoChunkInit, EncodedVideoChunkType } from './EncodedVideoChunk';
-export { EncodedAudioChunk, EncodedAudioChunkInit, EncodedAudioChunkType } from './EncodedAudioChunk';
+export { EncodedVideoChunk, type EncodedVideoChunkInit, type EncodedVideoChunkType } from './EncodedVideoChunk';
+export { EncodedAudioChunk, type EncodedAudioChunkInit, type EncodedAudioChunkType } from './EncodedAudioChunk';
 
 // Color space
-export { VideoColorSpace, VideoColorSpaceInit, VideoColorPrimaries, VideoTransferCharacteristics, VideoMatrixCoefficients } from './VideoColorSpace';
+export { VideoColorSpace, type VideoColorSpaceInit, type VideoColorPrimaries, type VideoTransferCharacteristics, type VideoMatrixCoefficients } from './VideoColorSpace';
 
 // Image decoder
-export { ImageDecoder, ImageDecoderInit, ImageDecodeResult, ImageDecodeOptions } from './ImageDecoder';
+export { ImageDecoder, type ImageDecoderInit, type ImageDecodeResult, type ImageDecodeOptions } from './ImageDecoder';
 
 // Video encoder/decoder
 export {
   VideoEncoder,
-  VideoEncoderConfig,
-  VideoEncoderInit,
-  VideoEncoderSupport,
-  VideoEncoderOutputMetadata,
-  VideoEncoderEncodeOptions,
-  LatencyMode,
-  BitrateMode,
-  AlphaOption,
+  type VideoEncoderConfig,
+  type VideoEncoderInit,
+  type VideoEncoderSupport,
+  type VideoEncoderOutputMetadata,
+  type VideoEncoderEncodeOptions,
+  type LatencyMode,
+  type BitrateMode,
+  type AlphaOption,
 } from './VideoEncoder';
 
 export {
   VideoDecoder,
-  VideoDecoderConfig,
-  VideoDecoderInit,
-  VideoDecoderSupport,
+  type VideoDecoderConfig,
+  type VideoDecoderInit,
+  type VideoDecoderSupport,
 } from './VideoDecoder';
 
 // Audio encoder/decoder
 export {
   AudioEncoder,
-  AudioEncoderConfig,
-  AudioEncoderInit,
-  AudioEncoderSupport,
-  AudioEncoderOutputMetadata,
-  AudioBitrateMode,
+  type AudioEncoderConfig,
+  type AudioEncoderInit,
+  type AudioEncoderSupport,
+  type AudioEncoderOutputMetadata,
+  type AudioBitrateMode,
 } from './AudioEncoder';
 
 export {
   AudioDecoder,
-  AudioDecoderConfig,
-  AudioDecoderInit,
-  AudioDecoderSupport,
+  type AudioDecoderConfig,
+  type AudioDecoderInit,
+  type AudioDecoderSupport,
 } from './AudioDecoder';
 
 // Codec registry utilities
@@ -68,12 +68,12 @@ export {
 } from './codec-registry';
 
 // Type exports
-export { CodecState, BufferSource, DOMRectReadOnly } from './types';
+export { type CodecState, type BufferSource, DOMRectReadOnly } from './types';
 
 // Native utilities (if available)
 import { native as _native } from './native';
 
-export { getNativeVariant, NativeVariant } from './native';
+export { getNativeVariant, type NativeVariant } from './native';
 
 /**
  * Get FFmpeg version information

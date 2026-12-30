@@ -69,7 +69,7 @@ Install `node-webcodecs@^1.4.0` or build the checkout. The root WebCodecs API ne
 
 ES modules and CommonJS use the same entry points. TypeScript consumers can use `moduleResolution: "NodeNext"` or `"Bundler"` with Node types. The Playwright subpath imports browser types separately.
 
-**TypeScript 5.9 with Mediabunny 1.66.7** can report duplicate `ImageBufferSource` declarations when the TypeScript DOM library and Mediabunny's older WebCodecs definitions load together. If your project has this combination, add the following override to the root `package.json` of the consuming npm project and run `npm install`. The SDK's own development override does not propagate to installed projects.
+**TypeScript 6.0 with Mediabunny 1.66.8** can report duplicate `ImageBufferSource` declarations when the TypeScript DOM library and Mediabunny's older WebCodecs definitions load together. If your project has this combination, add the following override to the root `package.json` of the consuming npm project and run `npm install`. The SDK's own development override does not propagate to installed projects.
 
 ```json
 {

@@ -18,17 +18,18 @@ jobs:
         os: [ubuntu-latest, macos-latest]
         node: [18, 20, 22, 24, 26]
         include:
-          # Playwright 1.57 ships a Chromium shell for Ubuntu 24.04.
+          # Run the Chromium smoke test on a fixed Linux image.
           - os: ubuntu-24.04
             node: 22
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Setup Node.js
+      - name: Set up the build toolchain
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: ${{ matrix.node }}
+          # cmake-js 9 and Vitest 5 require recent Node. Test the N-API build on older runtimes below.
+          node-version: ${{ matrix.node < 22 && 22 || matrix.node }}
 
       - name: Install FFmpeg (Ubuntu)
         if: runner.os == 'Linux'
@@ -48,12 +49,17 @@ jobs:
           npm run build:native
           npm run build:ts
 
+      - name: Switch to the target runtime
+        if: matrix.node < 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+
       - name: Run tests
         run: npm test
 
       - name: Run spec-compliance tests
-        # Vitest 4 requires Node 20 or newer.
-        if: matrix.node != 18
+        if: matrix.node >= 22
         run: npm run test:spec
 
       - name: Run integration tests including codec round trips

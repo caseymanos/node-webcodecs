@@ -18,7 +18,6 @@ import path from 'path';
 // - Platform/arch detection (darwin-arm64, linux-x64, etc.)
 // - libc variant detection (glibc vs musl)
 // - Fallback to build/Release for local development
-// eslint-disable-next-line @typescript-eslint/no-var-requires
 const nodeGypBuild = require('node-gyp-build');
 
 export type NativeVariant = 'dynamic' | 'static' | 'source';
@@ -40,7 +39,6 @@ function loadNodeGypBuild(requireSource: boolean): any {
   if (requireSource && isPrebuild) {
     throw new Error('no local build found — run: npx cmake-js compile');
   }
-  // eslint-disable-next-line @typescript-eslint/no-var-requires
   const binding = require(resolved);
   verifyBinding(binding);
   loadedVariant = isPrebuild ? 'dynamic' : 'source';
@@ -57,7 +55,6 @@ function loadMacFFmpeg8(): any {
 }
 
 function loadStatic(): any {
-  // eslint-disable-next-line @typescript-eslint/no-var-requires
   const binding = require(staticPackage);
   verifyBinding(binding);
   loadedVariant = 'static';

@@ -4,9 +4,9 @@
  */
 
 import { view, packetBytes, owned } from './buffers';
-import { AudioData, AudioDataInit, AudioSampleFormat } from './AudioData';
+import { AudioData, AudioSampleFormat } from './AudioData';
 import { EncodedAudioChunk } from './EncodedAudioChunk';
-import { isAudioCodecSupported, getFFmpegAudioDecoder, parseAacCodecString } from './codec-registry';
+import { isAudioCodecSupported, getFFmpegAudioDecoder } from './codec-registry';
 import { CodecState, DOMException, BufferSource } from './types';
 
 export interface AudioDecoderConfig {
@@ -279,7 +279,7 @@ export class AudioDecoder {
   private _onError(message: string): void {
     try {
       this._errorCallback(new DOMException(message, 'EncodingError') as any);
-    } catch (e) {
+    } catch {
       // Don't propagate callback errors
     }
   }

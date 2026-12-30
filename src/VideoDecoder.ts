@@ -343,7 +343,7 @@ export class VideoDecoder {
   private _onError(message: string): void {
     try {
       this._errorCallback(new DOMException(message, 'EncodingError') as any);
-    } catch (e) {
+    } catch {
       // Don't propagate callback errors
     }
   }

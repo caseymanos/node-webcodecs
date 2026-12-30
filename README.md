@@ -32,7 +32,7 @@ Install the matching binary with the JavaScript wrapper. If you distribute nativ
 
 ## Requirements
 
-- Node.js 18+
+- Node.js 18+ for the core runtime. Use Node.js 22.22.2+, 24.15+ or 26+ for development and source builds. Sharp 0.35 requires Node.js 20.9+.
 - No system dependencies on **linux-x64**, **linux-arm64**, and **macOS arm64** — see below
 
 The loader resolves a native binding in this order:
@@ -373,7 +373,7 @@ A match can miss a stale target. Recheck application identity, permissions and p
 
 ## Screen memory and replay
 
-Install `mediabunny` for file input and `sharp` for screen encoding. Both are optional peers. The example was tested with Mediabunny 1.66.7 and Sharp 0.34.5. Use a redacted recording and a new output directory. It writes images and a manifest with action IDs, timestamps and SHA-256 hashes.
+Install `mediabunny` for file input and `sharp` for screen encoding. Both are optional peers. The example was tested with Mediabunny 1.66.8 and Sharp 0.35.6. Use a redacted recording and a new output directory. It writes images and a manifest with action IDs, timestamps and SHA-256 hashes.
 
 ```sh
 node examples/agent-memory.mjs recording.mp4 run-01 draft=1.2 preview=3.7

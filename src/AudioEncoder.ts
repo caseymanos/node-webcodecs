@@ -297,7 +297,7 @@ export class AudioEncoder {
 
     try {
       this._outputCallback(chunk, metadata);
-    } catch (e) {
+    } catch {
       // Don't propagate callback errors
     }
   }
@@ -305,7 +305,7 @@ export class AudioEncoder {
   private _onError(message: string): void {
     try {
       this._errorCallback(new DOMException(message, 'EncodingError') as any);
-    } catch (e) {
+    } catch {
       // Don't propagate callback errors
     }
   }

@@ -6,7 +6,7 @@
 import { probe } from './probe';
 import { owned } from './buffers';
 import { VideoFrame } from './VideoFrame';
-import { EncodedVideoChunk, EncodedVideoChunkType } from './EncodedVideoChunk';
+import { EncodedVideoChunk } from './EncodedVideoChunk';
 import { isVideoCodecSupported, getFFmpegVideoCodec, parseAvcCodecString } from './codec-registry';
 import { CodecState, DOMException } from './types';
 import { VideoColorSpaceInit } from './VideoColorSpace';
@@ -895,7 +895,7 @@ export class VideoEncoder {
 
     try {
       this._outputCallback(chunk, metadata);
-    } catch (e) {
+    } catch {
       // Don't propagate callback errors
     }
   }
@@ -903,7 +903,7 @@ export class VideoEncoder {
   private _onError(message: string): void {
     try {
       this._errorCallback(new DOMException(message, 'EncodingError') as any);
-    } catch (e) {
+    } catch {
       // Don't propagate callback errors
     }
   }

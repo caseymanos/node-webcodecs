@@ -1,4 +1,4 @@
-import type { InputVideoTrack, VideoSample } from 'mediabunny';
+import type { InputVideoTrack, VideoSample } from 'mediabunny' with { 'resolution-mode': 'import' };
 import { VideoDecoder, VideoDecoderConfig } from './VideoDecoder';
 import { VideoFrame } from './VideoFrame';
 import { EncodedVideoChunk } from './EncodedVideoChunk';
@@ -10,7 +10,7 @@ export interface ExactSink {
 }
 
 // Keep Mediabunny's ESM and CJS object identities separate.
-export function bindExactSink(mb: typeof import('mediabunny')) {
+export function bindExactSink(mb: typeof import('mediabunny', { with: { 'resolution-mode': 'import' } })) {
   return async function exactSink(track: InputVideoTrack): Promise<ExactSink> {
     const packets = new mb.EncodedPacketSink(track);
     const config = await track.getDecoderConfig();
